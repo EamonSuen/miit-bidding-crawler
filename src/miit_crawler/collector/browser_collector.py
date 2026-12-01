@@ -76,6 +76,8 @@ class BrowserCollector:
         self.pending_click_title: str = ""
         self.pending_click_date: str = ""
         self._quiet_detail_log: bool = False
+        self._active_progress: Progress | None = None
+        self._active_list_latest_date: str = ""
 
         # 本次会话统计
         self.session_stats = {
@@ -220,10 +222,28 @@ class BrowserCollector:
                 )
             self.session_stats["list_pages"] += 1
             self.session_stats["new_items"] += new_cnt
-            self.console.print(
-                f"[cyan][列表入库][/cyan] {parsed.category}/{parsed.subtype} "
-                f"第 {parsed.page_num or '?'} 页 | 本页 {len(parsed.list_items)} 条"
-                f"（新增 {new_cnt} 条）| 远端总数 {parsed.total_count or '?'}"
+            dates = [it.publish_date for it in parsed.list_items if it.publish_date]
+            if dates:
+                date_span = dates[0] if dates[0] == dates[-1] else f"{dates[0]}~{dates[-1]}"
+                self._active_list_latest_date = dates[-1]
+            else:
+                date_span = "----"
+            first_title = (parsed.list_items[0].title if parsed.list_items else "")[:40]
+            done_cnt, pending_cnt = self.state_db.count_details_progress(
+                [(parsed.category, parsed.subtype)]
+            )
+            indexed_total = done_cnt + pending_cnt
+            out_console = (
+                self._active_progress.console
+                if self._active_progress is not None
+                else self.console
+            )
+            out_console.print(
+                f"[green]✓[/green] [bold cyan]第 {parsed.page_num or '?'} 页[/bold cyan] "
+                f"| [dim]{date_span}[/dim] "
+                f"| 本页 {len(parsed.list_items)} ([green]+{new_cnt}[/green]) "
+                f"| 累计 {indexed_total:,} 条"
+                + (f" | {first_title}" if first_title else "")
             )
             return
 
@@ -262,9 +282,13 @@ class BrowserCollector:
                 )
             self.session_stats["details_saved"] += 1
             if not self._quiet_detail_log:
-                short_title = (rec.title or rec.uuid)[:48]
-                self.console.print(
-                    f"[green][详情入库][/green] {rec.subtype} | {rec.publish_date or '----'} | {short_title}"
+                out_console = (
+                    self._active_progress.console
+                    if self._active_progress is not None
+                    else self.console
+                )
+                out_console.print(
+                    f"  [green]↳ 详情[/green] [dim]{rec.publish_date or '----'}[/dim] | {rec.title or rec.uuid}"
                 )
             return
 
@@ -896,58 +920,131 @@ class BrowserCollector:
         if effective_start > 1:
             self._jump_to_page(page, effective_start, spec.label)
 
-        # 5. 逐页采集（max_pages <= 0 表示全量采至最后一页）
+        # 5. 逐页采集（max_pages <= 0 表示全量采至最后一页），底部固定实时进度条
         pages_processed = 0
         current_page = effective_start
-        while max_pages <= 0 or pages_processed < max_pages:
-            if page.is_closed():
-                break
-            if self.captcha_guard.wait_for_human(
-                page, f"[{self.profile_name}] {spec.label} 第 {current_page} 页"
-            ):
-                self.session_stats["captchas_waited"] += 1
+        start_ts = time.monotonic()
 
-            # 若列表尚未渲染出条目，最多再等 6 秒避免过早判空或误判末页
-            if not (self.last_list_event and self.last_list_event.list_items):
-                self._wait_for_list_loaded(page, self.session_stats["list_pages"] - 1, timeout_s=6.0)
+        remote_pages = (
+            self.last_list_event.total_pages
+            if (self.last_list_event and self.last_list_event.total_pages)
+            else 0
+        )
+        init_total = max_pages if max_pages > 0 else max(remote_pages, current_page, 1)
+        init_completed = 0 if max_pages > 0 else max(current_page - 1, 0)
 
-            if fetch_details:
-                time.sleep(0.6)
-                self._collect_current_page_details(page, spec)
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[bold cyan]{task.description}"),
+            BarColumn(bar_width=24),
+            TaskProgressColumn(),
+            MofNCompleteColumn(),
+            TextColumn("[green]{task.fields[rate]}"),
+            TimeElapsedColumn(),
+            TextColumn("剩余"),
+            TimeRemainingColumn(),
+            TextColumn("[dim]{task.fields[date_pos]}"),
+            TextColumn("{task.fields[status]}"),
+            console=self.console,
+            refresh_per_second=4,
+        )
 
-            pages_processed += 1
-            if max_pages > 0 and pages_processed >= max_pages:
-                break
-
-            if page.is_closed():
-                break
-
-            # 若列表仍是空页且可能刚取消验证，不再误判“已到达最后一页”
-            if not (self.last_list_event and self.last_list_event.list_items):
-                self.console.print(
-                    f"[yellow][{self.profile_name}] {spec.label} 当前页未检测到列表数据（可能未完成验证），暂停本子栏目。[/yellow]"
+        self._active_progress = progress
+        try:
+            with progress:
+                task_id = progress.add_task(
+                    spec.label,
+                    total=init_total,
+                    completed=init_completed,
+                    rate="0.0 页/分",
+                    date_pos=self._active_list_latest_date or "----",
+                    status="[cyan]就绪[/cyan]",
                 )
-                break
 
-            prev_pages = self.session_stats["list_pages"]
-            if not self._click_next_page(page, current_page + 1, spec.label, prev_pages=prev_pages):
-                self.console.print(
-                    f"[green][{self.profile_name}] {spec.label} 已到达最后一页，本子栏目采集结束。[/green]"
-                )
-                break
-            self._wait_for_list_loaded(page, prev_pages)
+                def _set_status(msg: str) -> None:
+                    progress.update(task_id, status=msg)
 
-            current_page += 1
-            if fetch_details:
-                self._polite_sleep(
-                    self.config.rate_limit.page_delay_min,
-                    self.config.rate_limit.page_delay_max,
-                )
-            else:
-                self._polite_sleep(
-                    self.config.rate_limit.list_only_page_delay_min,
-                    self.config.rate_limit.list_only_page_delay_max,
-                )
+                self.captcha_guard.status_callback = _set_status
+
+                while max_pages <= 0 or pages_processed < max_pages:
+                    if page.is_closed():
+                        break
+                    if self.captcha_guard.wait_for_human(
+                        page, f"[{self.profile_name}] {spec.label} 第 {current_page} 页"
+                    ):
+                        self.session_stats["captchas_waited"] += 1
+
+                    # 若列表尚未渲染出条目，最多再等 6 秒避免过早判空或误判末页
+                    if not (self.last_list_event and self.last_list_event.list_items):
+                        self._wait_for_list_loaded(
+                            page, self.session_stats["list_pages"] - 1, timeout_s=6.0
+                        )
+
+                    if fetch_details:
+                        _set_status("[cyan]采本页详情...[/cyan]")
+                        time.sleep(0.6)
+                        self._collect_current_page_details(page, spec)
+
+                    pages_processed += 1
+                    elapsed_min = max((time.monotonic() - start_ts) / 60.0, 1e-6)
+                    page_rate = pages_processed / elapsed_min
+                    if self.last_list_event and self.last_list_event.total_pages:
+                        remote_pages = self.last_list_event.total_pages
+
+                    if max_pages > 0:
+                        bar_total = max_pages
+                        bar_done = pages_processed
+                    else:
+                        bar_total = max(remote_pages, current_page, 1)
+                        bar_done = min(current_page, bar_total)
+
+                    progress.update(
+                        task_id,
+                        total=bar_total,
+                        completed=bar_done,
+                        rate=f"{page_rate:.1f} 页/分",
+                        date_pos=self._active_list_latest_date or "----",
+                        status="[green]本页完成[/green]",
+                    )
+
+                    if max_pages > 0 and pages_processed >= max_pages:
+                        break
+
+                    if page.is_closed():
+                        break
+
+                    # 若列表仍是空页且可能刚取消验证，不再误判“已到达最后一页”
+                    if not (self.last_list_event and self.last_list_event.list_items):
+                        progress.console.print(
+                            f"[yellow][{self.profile_name}] {spec.label} 当前页未检测到列表数据（可能未完成验证），暂停本子栏目。[/yellow]"
+                        )
+                        break
+
+                    _set_status(f"[cyan]翻至第 {current_page + 1} 页...[/cyan]")
+                    prev_pages = self.session_stats["list_pages"]
+                    if not self._click_next_page(
+                        page, current_page + 1, spec.label, prev_pages=prev_pages
+                    ):
+                        progress.console.print(
+                            f"[green][{self.profile_name}] {spec.label} 已到达最后一页，本子栏目采集结束。[/green]"
+                        )
+                        break
+                    self._wait_for_list_loaded(page, prev_pages)
+
+                    current_page += 1
+                    if fetch_details:
+                        self._polite_sleep(
+                            self.config.rate_limit.page_delay_min,
+                            self.config.rate_limit.page_delay_max,
+                        )
+                    else:
+                        self._polite_sleep(
+                            self.config.rate_limit.list_only_page_delay_min,
+                            self.config.rate_limit.list_only_page_delay_max,
+                        )
+        finally:
+            self.captcha_guard.status_callback = None
+            self._active_progress = None
 
     def _apply_filters(
         self,
