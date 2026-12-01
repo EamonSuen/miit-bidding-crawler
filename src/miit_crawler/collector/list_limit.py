@@ -12,8 +12,8 @@ import json
 #: 站点前端固定值，作为未改写时的参照
 DEFAULT_SITE_LIMIT = 15
 
-#: 允许请求的上限，避免一次性拉取过多数据给站点造成压力
-MAX_LIST_LIMIT = 100
+#: 允许请求的上限；实际能用多大由服务端决定，这里只做客户端保护
+MAX_LIST_LIMIT = 500
 
 #: 会被改写的列表接口（与 config/categories.yaml 中 ignore 段保持同步）
 LIST_LIMIT_URL_PATTERNS = (

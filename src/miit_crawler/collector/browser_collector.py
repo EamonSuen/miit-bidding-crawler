@@ -68,8 +68,11 @@ class BrowserCollector:
         self.window_position = window_position
         self.window_size = window_size
         # 改写列表请求单页条数；0 表示保持站点前端固定的 15 条
+        if list_limit > MAX_LIST_LIMIT:
+            self.console.print(
+                f"[yellow]--list-limit 最大 {MAX_LIST_LIMIT}，已按上限处理。[/yellow]"
+            )
         self.list_limit = max(0, min(list_limit, MAX_LIST_LIMIT))
-        self._list_limit_context: Any = None
         self._list_limit_checked = False
         self.raw_store = RawStore(config.raw_dir)
         self.state_db = StateDB(config.state_db_path)
@@ -150,12 +153,11 @@ class BrowserCollector:
         """在上下文级别改写列表请求的 limit，使同样的数据量需要更少的分页请求。"""
         if self.list_limit <= 0:
             return
-        self._list_limit_context = context
         for pattern in LIST_LIMIT_URL_PATTERNS:
             context.route(pattern, self._on_list_route)
         self.console.print(
             f"[cyan]单页条数改写已启用：列表请求 limit -> {self.list_limit}"
-            f"（站点默认 {DEFAULT_SITE_LIMIT}）。服务端若不采纳，会在首页响应后自动回退。[/cyan]"
+            f"（站点默认 {DEFAULT_SITE_LIMIT}）。首屏响应后按服务端实际返回的条数继续。[/cyan]"
         )
 
     def _on_list_route(self, route: Any) -> None:
@@ -177,33 +179,27 @@ class BrowserCollector:
             route.continue_(post_data=rewritten, headers=headers)
 
     def _verify_list_limit(self, parsed: ParsedResponse) -> None:
-        """以服务端返回的 pageSize 为准校验改写是否生效，不生效则立即停止改写。"""
+        """以服务端返回的 pageSize 为准：采纳则沿用，被限制则按服务端的值继续。"""
         if self.list_limit <= 0 or self._list_limit_checked:
             return
-        if not parsed.page_size:
+        if not parsed.page_size or parsed.page_size <= 0:
             return
         self._list_limit_checked = True
-        if parsed.page_size >= self.list_limit:
-            self.session_stats["list_limit_effective"] = parsed.page_size
+        requested = self.list_limit
+        actual = parsed.page_size
+        self.session_stats["list_limit_effective"] = actual
+        if actual >= requested:
             self.console.print(
-                f"[green]服务端已采纳单页 {parsed.page_size} 条，"
+                f"[green]服务端已采纳单页 {actual} 条，"
                 "同样的数据量所需翻页（及滑块）次数相应减少。[/green]"
             )
             return
+        # 服务端给了更小的页大小：改按它的值继续，后续页号换算也以实际值为准
+        self.list_limit = actual
         self.console.print(
-            f"[yellow]服务端未采纳 {self.list_limit} 条/页（实际返回 {parsed.page_size}），"
-            "已自动停止改写并恢复站点默认分页。[/yellow]"
+            f"[yellow]服务端把单页条数限制为 {actual} 条（请求 {requested}），"
+            f"已按 {actual} 条/页继续。[/yellow]"
         )
-        self.session_stats["list_limit_effective"] = parsed.page_size
-        self.list_limit = 0
-        context = self._list_limit_context
-        if context is None:
-            return
-        for pattern in LIST_LIMIT_URL_PATTERNS:
-            try:
-                context.unroute(pattern)
-            except Exception:
-                pass
 
     def _attach_response_listener(self, page: Any) -> None:
         def on_response(response: Any) -> None:

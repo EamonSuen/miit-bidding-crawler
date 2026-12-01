@@ -49,4 +49,4 @@ def test_rewrite_handles_string_limit() -> None:
 
 
 def test_max_limit_constant_is_conservative() -> None:
-    assert 15 < MAX_LIST_LIMIT <= 100
+    assert MAX_LIST_LIMIT == 500
