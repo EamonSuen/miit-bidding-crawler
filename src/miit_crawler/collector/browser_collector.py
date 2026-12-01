@@ -400,15 +400,15 @@ class BrowserCollector:
         limit: int = 200,
         follow: bool = False,
         poll_interval: float = 5.0,
-        concurrency: int = 3,
-        delay_min: float = 0.4,
-        delay_max: float = 0.8,
+        concurrency: int = 1,
+        delay_min: float = 0.7,
+        delay_max: float = 1.1,
     ) -> None:
-        """对状态库中已有 UUID 但未抓详情的记录进行温和并发补采（支持 --follow 边翻边拉）。"""
+        """对状态库中已有 UUID 但未抓详情的记录进行礼貌补采（默认严格串行避免触发网关并发限流）。"""
         from playwright.sync_api import sync_playwright
 
-        batch_size = max(1, min(int(concurrency), 8))
-        eff_delay_min = max(0.2, float(delay_min))
+        batch_size = max(1, min(int(concurrency), 4))
+        eff_delay_min = max(0.4, float(delay_min))
         eff_delay_max = max(eff_delay_min, float(delay_max))
 
         specs = self.config.list_target_subtypes(target)
@@ -416,7 +416,6 @@ class BrowserCollector:
         skipped_uuids: set[str] = set()
 
         def _fetch_batch(max_remaining: int | None) -> list[dict[str, Any]]:
-            # 每次从数据库多取一些待采行，避免跳过已记录异常 UUID 后空转
             fetch_cap = (
                 max(batch_size * 4, 40)
                 if max_remaining is None
@@ -432,7 +431,7 @@ class BrowserCollector:
                         batch.append(row)
                         if max_remaining is not None and len(batch) >= max_remaining:
                             return batch
-                        if len(batch) >= batch_size * 4:
+                        if len(batch) >= max(batch_size * 4, 20):
                             return batch
             return batch
 
@@ -455,8 +454,8 @@ class BrowserCollector:
         with sync_playwright() as pw:
             context = self._launch_context(pw)
             page = context.pages[0] if context.pages else context.new_page()
-            page.goto(self.config.gateway_url, wait_until="domcontentloaded", timeout=60_000)
-            time.sleep(1.5)
+            page.goto(self.config.gateway_url, wait_until="load", timeout=60_000)
+            time.sleep(2.0)
 
             fetched_count = 0
             start_ts = time.monotonic()
@@ -480,7 +479,6 @@ class BrowserCollector:
                 TimeElapsedColumn(),
                 TextColumn("剩余"),
                 TimeRemainingColumn(),
-                TextColumn("[dim]{task.fields[latest]}"),
                 console=self.console,
                 refresh_per_second=4,
             )
@@ -492,7 +490,6 @@ class BrowserCollector:
                         total=max(init_total, 1),
                         completed=done_now,
                         rate="0 条/分",
-                        latest="准备中...",
                     )
                     while not page.is_closed() and not stop_requested:
                         rem_limit = (limit - fetched_count) if limit > 0 else None
@@ -504,15 +501,16 @@ class BrowserCollector:
                             eff_total = max(done_now + pending_now - len(skipped_uuids), done_now, 1)
                             progress.update(
                                 task_id,
+                                description="等待新页" if follow else "全部完成",
                                 total=eff_total,
                                 completed=done_now,
-                                latest="等待第一步新页..." if follow else "全部完成",
                             )
                             if not follow:
                                 break
                             time.sleep(poll_interval)
                             continue
 
+                        progress.update(task_id, description="全文补采")
                         for offset in range(0, len(pending), batch_size):
                             if page.is_closed() or stop_requested:
                                 break
@@ -550,18 +548,33 @@ class BrowserCollector:
                                 """async (items) => {
                                     return await Promise.all(items.map(async (item) => {
                                         try {
-                                            const resp = await fetch(item.url, { credentials: 'include' });
+                                            const resp = await fetch(item.url, {
+                                                credentials: 'include',
+                                                headers: { 'Accept': 'application/json, text/plain, */*' }
+                                            });
                                             const text = await resp.text();
-                                            return { uuid: item.uuid, status: resp.status, text, error: '' };
+                                            const contentType = resp.headers.get('content-type') || '';
+                                            return {
+                                                uuid: item.uuid,
+                                                status: resp.status,
+                                                contentType,
+                                                text,
+                                                error: ''
+                                            };
                                         } catch (e) {
-                                            return { uuid: item.uuid, status: 0, text: '', error: String(e) };
+                                            return {
+                                                uuid: item.uuid,
+                                                status: 0,
+                                                contentType: '',
+                                                text: '',
+                                                error: String(e)
+                                            };
                                         }
                                     }));
                                 }""",
                                 req_items,
                             )
 
-                            latest_label = ""
                             for res in results:
                                 uuid = res["uuid"]
                                 row, req_url = row_by_uuid[uuid]
@@ -584,8 +597,10 @@ class BrowserCollector:
                                         )
                                         skipped_uuids.add(uuid)
                                         continue
+                                    snippet = (res.get("text") or "").strip().replace("\n", " ")[:120]
                                     progress.console.print(
-                                        f"[red]接口返回 HTTP {res['status']}，已立即停止补采以遵守站点限制。[/red]"
+                                        f"[red]接口返回 HTTP {res['status']} ({res.get('contentType', '')}) | "
+                                        f"摘要: {snippet or '<空>'} — 已立即停止补采以遵守站点限制。[/red]"
                                     )
                                     stop_requested = True
                                     break
@@ -593,7 +608,11 @@ class BrowserCollector:
                                 try:
                                     payload = json.loads(res["text"])
                                 except json.JSONDecodeError:
-                                    progress.console.print("[red]响应非 JSON（可能触发验证或限流），已立即停止。[/red]")
+                                    snippet = (res.get("text") or "").strip().replace("\n", " ")[:120]
+                                    progress.console.print(
+                                        f"[red]响应非 JSON（status=200, type={res.get('contentType', '')}, "
+                                        f"摘要={snippet or '<空响应>'}）——可能触发限流或会话未就绪，已立即停止。[/red]"
+                                    )
                                     stop_requested = True
                                     break
 
@@ -624,8 +643,9 @@ class BrowserCollector:
                                     rec = parsed.detail_record
                                     if rec is not None:
                                         dt_txt = rec.publish_date or "----"
-                                        title_short = (rec.title or rec.uuid)[:22]
-                                        latest_label = f"{dt_txt} {title_short}"
+                                        progress.console.print(
+                                            f"[green]✓[/green] [dim]{dt_txt}[/dim] | {rec.title or rec.uuid}"
+                                        )
                                 else:
                                     skipped_uuids.add(uuid)
 
@@ -637,14 +657,12 @@ class BrowserCollector:
                                 if limit > 0
                                 else max(done_now + pending_now - len(skipped_uuids), done_now, 1)
                             )
-                            update_kwargs: dict[str, Any] = {
-                                "total": eff_total,
-                                "completed": done_now,
-                                "rate": f"{rate_val:.0f} 条/分",
-                            }
-                            if latest_label:
-                                update_kwargs["latest"] = latest_label
-                            progress.update(task_id, **update_kwargs)
+                            progress.update(
+                                task_id,
+                                total=eff_total,
+                                completed=done_now,
+                                rate=f"{rate_val:.0f} 条/分",
+                            )
 
                             if not stop_requested:
                                 self._polite_sleep(eff_delay_min, eff_delay_max)

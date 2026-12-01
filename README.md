@@ -57,27 +57,27 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 ### 第 2 步：无人值守补采全部全文（`details`）
 
-**方式 A（最稳，零并发）**：等第 1 步划完并退出后，单独运行 `details` 拉齐所有已收集 UUID 的完整公告正文（默认同浏览器内 3 并发 + 批次间隔 0.4～0.8s，约 150～200 条/分钟，无需人工操作；`--limit 0` 表示补齐全部待采记录）：
+**方式 A（最稳，零并发）**：等第 1 步划完并退出后，单独运行 `details` 拉齐所有已收集 UUID 的完整公告正文（默认严格串行 `--concurrency 1` + 平滑间隔 `0.7～1.1s`，避免触发网关瞬时并发限流，上方滚完整标题、底部固定进度条；`--limit 0` 表示补齐全部待采记录）：
 
 ```bash
-# 优先补齐全部【中标信息】详情全文（默认 --concurrency 3）
+# 优先补齐全部【中标信息】详情全文
 .venv/bin/miit-crawler details --target award --limit 0
 
 # 再补齐全部【招标信息】详情全文
 .venv/bin/miit-crawler details --target bid --limit 0
 
-# 或一次性补齐全部中标 + 招标待采详情（可按需微调 --concurrency 2~4）
-.venv/bin/miit-crawler details --target all --limit 0 --concurrency 3
+# 或一次性补齐全部中标 + 招标待采详情（如网关较敏感可放宽 --delay-min 1.2 --delay-max 1.8）
+.venv/bin/miit-crawler details --target all --limit 0
 ```
 
-**方式 B（流水线并行：边划列表边拉全文）**：由于只有第 1 步触发滑块验证、第 2 步使用独立 Chrome 配置目录（`details-worker`）且仅发温和 `GET` 详情请求，可在两个终端里**同时运行**：
+**方式 B（流水线并行：边划列表边拉全文）**：由于只有第 1 步触发滑块验证、第 2 步使用独立 Chrome 配置目录（`details-worker`）且仅发温和串行 `GET` 详情请求，可在两个终端里**同时运行**：
 
 ```bash
 # 终端 1：专心划滑块收集 UUID 清单
 .venv/bin/miit-crawler assist --target candidate_publicity --list-only --max-pages 0
 
-# 终端 2：持续监听 SQLite 新入库 UUID，边翻页边自动小批次拉取全文（队列空时每 5 秒轮询，Ctrl+C 随时停）
-.venv/bin/miit-crawler details --target all --limit 0 --follow --concurrency 3
+# 终端 2：持续监听 SQLite 新入库 UUID，边翻页边拉取全文（上方打印完整标题 + 底部固定进度条）
+.venv/bin/miit-crawler details --target all --limit 0 --follow
 ```
 
 ### 第 3 步：一键结构化清洗并导出多格式数据集（`clean`）
@@ -152,8 +152,8 @@ bash scripts/04_clean_and_export.sh    # 清洗并导出结构化数据
 | `--limit N` | `details` 专用：本次最多补采条数；设为 `0` 表示补齐全部待采记录 |
 | `--follow` | `details` 专用：持续监听 SQLite 新入库 UUID，适合与第一步 `--list-only` 同时并行运行 |
 | `--poll-interval S` | `details --follow` 轮询间隔秒数（默认 `5.0`） |
-| `--concurrency N` | `details` 专用：单浏览器内每批并发拉取详情数（默认 `3`，上限 `8`，推荐 `2~4`） |
-| `--delay-min` / `--delay-max` | `details` 专用：每批拉取后的礼貌停顿区间秒数（默认 `0.4` ~ `0.8`） |
+| `--concurrency N` | `details` 专用：每批拉取详情条数（默认 `1` 严格串行防限流，上限 `4`） |
+| `--delay-min` / `--delay-max` | `details` 专用：每次拉取后的礼貌停顿区间秒数（默认 `0.7` ~ `1.1`，下限 `0.4`） |
 
 ---
 

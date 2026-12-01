@@ -148,20 +148,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_details.add_argument(
         "--concurrency",
         type=int,
-        default=3,
-        help="单浏览器内每批并发拉取详情条数（默认 3，上限 8，推荐 2~4 以兼顾速度与温和度）",
+        default=1,
+        help="单浏览器内每批拉取详情条数（默认 1 严格串行避免触发网关并发限流，上限 4）",
     )
     p_details.add_argument(
         "--delay-min",
         type=float,
-        default=0.4,
-        help="每批详情拉取后的最小礼貌间隔秒数（默认 0.4，下限 0.2）",
+        default=0.7,
+        help="每次详情拉取后的最小礼貌间隔秒数（默认 0.7，下限 0.4）",
     )
     p_details.add_argument(
         "--delay-max",
         type=float,
-        default=0.8,
-        help="每批详情拉取后的最大礼貌间隔秒数（默认 0.8）",
+        default=1.1,
+        help="每次详情拉取后的最大礼貌间隔秒数（默认 1.1）",
     )
 
     # 4. clean: 结构化清洗导出
