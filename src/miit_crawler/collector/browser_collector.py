@@ -993,6 +993,23 @@ class BrowserCollector:
         except Exception:
             return False
 
+    def _page_progress_fields(self, current_page: int) -> dict[str, str]:
+        """按服务端最近一次返回的 totalPage 实时给出真实页码与剩余页数。
+
+        SPA 翻页不会刷新页面，总页数只能来自列表接口响应，因此每页都要重新取。
+        """
+        remote = (
+            self.last_list_event.total_pages
+            if (self.last_list_event and self.last_list_event.total_pages)
+            else 0
+        )
+        if remote:
+            return {
+                "page_pos": f"第 {current_page}/{remote} 页",
+                "remain": f"剩 {max(remote - current_page + 1, 0)} 页",
+            }
+        return {"page_pos": f"第 {current_page} 页", "remain": "剩 ? 页"}
+
     def _collect_subtype(
         self,
         page: Any,
@@ -1067,12 +1084,13 @@ class BrowserCollector:
         progress = Progress(
             SpinnerColumn(),
             TextColumn("[bold cyan]{task.description}"),
-            BarColumn(bar_width=24),
+            BarColumn(bar_width=20),
             TaskProgressColumn(),
-            MofNCompleteColumn(),
+            TextColumn("[magenta]{task.fields[page_pos]}"),
+            TextColumn("[magenta]{task.fields[remain]}"),
             TextColumn("[green]{task.fields[rate]}"),
             TimeElapsedColumn(),
-            TextColumn("剩余"),
+            TextColumn("预计"),
             TimeRemainingColumn(),
             TextColumn("[dim]{task.fields[date_pos]}"),
             TextColumn("{task.fields[status]}"),
@@ -1087,6 +1105,8 @@ class BrowserCollector:
                     spec.label,
                     total=init_total,
                     completed=init_completed,
+                    page_pos=f"第 {current_page} 页",
+                    remain="剩 ? 页",
                     rate="0.0 页/分",
                     date_pos=self._active_list_latest_date or "----",
                     status="[cyan]就绪[/cyan]",
@@ -1175,6 +1195,7 @@ class BrowserCollector:
                             rate=f"{page_rate:.1f} 页/分",
                             date_pos=self._active_list_latest_date or "----",
                             status="[green]本页完成[/green]",
+                            **self._page_progress_fields(current_page),
                         )
 
                         if max_pages > 0 and pages_processed >= max_pages:
@@ -1203,6 +1224,11 @@ class BrowserCollector:
 
                         self._wait_for_list_loaded(page, prev_pages)
                         current_page += 1
+                        progress.update(
+                            task_id,
+                            **self._page_progress_fields(current_page),
+                            status="[cyan]已翻页[/cyan]",
+                        )
 
                         if fetch_details:
                             self._polite_sleep(
