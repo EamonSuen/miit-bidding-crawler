@@ -67,7 +67,7 @@ class BrowserCollector:
         self.profile_name = profile_name.strip() or "default"
         self.window_position = window_position
         self.window_size = window_size
-        # 实验性：改写列表请求单页条数；0 表示保持站点前端固定的 15 条
+        # 改写列表请求单页条数；0 表示保持站点前端固定的 15 条
         self.list_limit = max(0, min(list_limit, MAX_LIST_LIMIT))
         self._list_limit_context: Any = None
         self._list_limit_checked = False
@@ -144,7 +144,7 @@ class BrowserCollector:
         return playwright.chromium.launch_persistent_context(**launch_kwargs)
 
     # ------------------------------------------------------------------
-    # 实验性：列表单页条数改写（不涉及验证码）
+    # 列表单页条数改写（不涉及验证码）
     # ------------------------------------------------------------------
     def _install_list_limit_route(self, context: Any) -> None:
         """在上下文级别改写列表请求的 limit，使同样的数据量需要更少的分页请求。"""
@@ -154,7 +154,7 @@ class BrowserCollector:
         for pattern in LIST_LIMIT_URL_PATTERNS:
             context.route(pattern, self._on_list_route)
         self.console.print(
-            f"[cyan]已启用实验性单页条数改写：列表请求 limit -> {self.list_limit}"
+            f"[cyan]单页条数改写已启用：列表请求 limit -> {self.list_limit}"
             f"（站点默认 {DEFAULT_SITE_LIMIT}）。服务端若不采纳，会在首页响应后自动回退。[/cyan]"
         )
 
@@ -1457,7 +1457,7 @@ class BrowserCollector:
             return f"{effective} 条（服务端实际返回）"
         if self.list_limit <= 0:
             return f"站点默认 {DEFAULT_SITE_LIMIT} 条"
-        return f"实验性改写为 {self.list_limit} 条（待服务端确认）"
+        return f"改写为 {self.list_limit} 条（待首屏响应确认）"
 
     def _print_session_summary(self) -> None:
         table = Table(title="本次采集会话汇总")
