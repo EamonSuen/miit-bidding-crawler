@@ -1,0 +1,292 @@
+"""全文补采的去重：领取隔离、租约回收、持久跳过与对账。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+from miit_tenders.models import RawDetailRecord, RawListItem
+from miit_tenders.storage import RawStore, StateDB
+
+PAIRS = [("award", "candidate_publicity")]
+
+
+def _seed(db: StateDB, count: int = 8) -> None:
+    db.upsert_list_items(
+        [
+            RawListItem(
+                uuid=f"uuid-{index:03d}",
+                category="award",
+                subtype="candidate_publicity",
+                title=f"公告 {index}",
+                publish_date=f"2026-01-{index:02d}",
+            )
+            for index in range(1, count + 1)
+        ]
+    )
+
+
+def test_claims_are_isolated_between_workers(tmp_path: Path) -> None:
+    with StateDB(tmp_path / "state.db") as db:
+        _seed(db)
+        first = db.claim_details("w1", PAIRS, limit=3)
+        second = db.claim_details("w2", PAIRS, limit=3)
+        assert len(first) == 3
+        assert len(second) == 3
+        assert not {row["uuid"] for row in first} & {row["uuid"] for row in second}
+
+        # 同一进程重复领取只会拿到还没被领走的
+        third = db.claim_details("w1", PAIRS, limit=10)
+        assert not {row["uuid"] for row in first} & {row["uuid"] for row in third}
+        assert len({row["uuid"] for row in first + second + third}) == 8
+
+
+def test_release_returns_tasks_to_the_queue(tmp_path: Path) -> None:
+    with StateDB(tmp_path / "state.db") as db:
+        _seed(db)
+        claimed = db.claim_details("w1", PAIRS, limit=2)
+        uuids = [row["uuid"] for row in claimed]
+        assert db.release_detail_claims("w1", uuids) == 2
+        again = db.claim_details("w2", PAIRS, limit=2)
+        assert {row["uuid"] for row in again} == set(uuids)
+
+
+def test_expired_lease_can_be_taken_over(tmp_path: Path) -> None:
+    with StateDB(tmp_path / "state.db") as db:
+        _seed(db, 2)
+        claimed = db.claim_details("crashed-worker", PAIRS, limit=2, lease_seconds=0.05)
+        assert len(claimed) == 2
+        assert db.claim_details("w2", PAIRS, limit=2, lease_seconds=60) == []
+        time.sleep(0.1)
+        taken = db.claim_details("w2", PAIRS, limit=2, lease_seconds=60)
+        assert {row["uuid"] for row in taken} == {row["uuid"] for row in claimed}
+
+
+def test_renew_extends_the_lease(tmp_path: Path) -> None:
+    with StateDB(tmp_path / "state.db") as db:
+        _seed(db, 1)
+        claimed = db.claim_details("w1", PAIRS, limit=1, lease_seconds=0.2)
+        uuid = claimed[0]["uuid"]
+        assert db.renew_detail_claims("w1", [uuid]) == 1
+        assert db.claim_details("w2", PAIRS, limit=1, lease_seconds=0.2) == []
+
+
+def test_skipped_rows_are_never_claimed_again(tmp_path: Path) -> None:
+    with StateDB(tmp_path / "state.db") as db:
+        _seed(db, 3)
+        claimed = db.claim_details("w1", PAIRS, limit=3)
+        db.mark_detail_skipped(claimed[0]["uuid"], "服务端单条响应超过 5MB 上限")
+
+        assert db.count_detail_skips(PAIRS) == 1
+        rest = db.claim_details("w2", PAIRS, limit=10)
+        assert claimed[0]["uuid"] not in {row["uuid"] for row in rest}
+
+        # 本轮结束后 pending 依然包含它，但不会再被领取
+        db.release_detail_claims("w2")
+        db.release_detail_claims("w1")
+        assert db.claim_details("w3", PAIRS, limit=10) != []
+        db.release_detail_claims("w3")
+        assert db.clear_detail_skips(PAIRS) == 1
+        retry = db.claim_details("w4", PAIRS, limit=10)
+        assert claimed[0]["uuid"] in {row["uuid"] for row in retry}
+
+
+def test_mark_fetched_clears_claim_and_skip(tmp_path: Path) -> None:
+    with StateDB(tmp_path / "state.db") as db:
+        _seed(db, 1)
+        row = db.claim_details("w1", PAIRS, limit=1)[0]
+        db.mark_detail_skipped(row["uuid"], "临时跳过")
+        db.mark_detail_fetched(
+            uuid=row["uuid"],
+            category=row["category"],
+            subtype=row["subtype"],
+            detail_file_path="data/raw/details/award/candidate_publicity/uu/uuid-001.json",
+        )
+        meta = db.get_announcement_meta(row["uuid"])
+        assert meta is not None
+        assert meta["detail_fetched"] == 1
+        assert meta["detail_claim_owner"] == ""
+        assert meta["detail_skipped_reason"] == ""
+        assert db.claim_details("w2", PAIRS, limit=5) == []
+
+
+def test_reconcile_absorbs_saved_files_and_resets_missing_ones(tmp_path: Path) -> None:
+    root = tmp_path
+    (root / "data" / "state").mkdir(parents=True)
+    raw = RawStore(root / "data" / "raw")
+    with StateDB(root / "data" / "state" / "crawl_state.db") as db:
+        _seed(db, 2)
+        # 1) 文件已落盘但库里还没有标记（上次保存后被 kill）
+        record = RawDetailRecord(
+            uuid="uuid-001", category="award", subtype="candidate_publicity", title="公告 1"
+        )
+        saved = raw.save_detail(record)
+        # 2) 库里标记已采但文件被删/丢失
+        db.mark_detail_fetched(
+            uuid="uuid-002",
+            category="award",
+            subtype="candidate_publicity",
+            detail_file_path="data/raw/details/award/candidate_publicity/missing.json",
+        )
+
+        stats = db.reconcile_detail_state(raw, PAIRS)
+        assert stats == {"reset_missing_file": 1, "absorbed_existing_file": 1}
+
+        meta = db.get_announcement_meta("uuid-001")
+        assert meta is not None and meta["detail_fetched"] == 1
+        assert json.loads(saved.read_text(encoding="utf-8"))["uuid"] == "uuid-001"
+
+        meta = db.get_announcement_meta("uuid-002")
+        assert meta is not None and meta["detail_fetched"] == 0
+        pending = {row["uuid"] for row in db.claim_details("w1", PAIRS, limit=10)}
+        assert pending == {"uuid-002"}
+
+
+def test_concurrent_claims_never_duplicate(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    with StateDB(db_path) as db:
+        _seed(db, 40)
+
+    claimed: list[str] = []
+    lock = threading.Lock()
+
+    def worker(name: str) -> None:
+        with StateDB(db_path) as db:
+            for _ in range(30):
+                rows = db.claim_details(name, PAIRS, limit=2, lease_seconds=60)
+                if not rows:
+                    return
+                with lock:
+                    claimed.extend(row["uuid"] for row in rows)
+
+    threads = [threading.Thread(target=worker, args=(f"w{index}",)) for index in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(claimed) == 40
+    assert len(set(claimed)) == 40
+
+
+def test_old_database_is_upgraded_in_place(tmp_path: Path) -> None:
+    db_path = tmp_path / "crawl_state.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE announcements (
+            uuid TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            subtype TEXT NOT NULL,
+            title TEXT NOT NULL,
+            publish_date TEXT DEFAULT '',
+            bid_id TEXT DEFAULT '',
+            bid_package_id TEXT DEFAULT '',
+            list_page_num INTEGER,
+            list_source_url TEXT DEFAULT '',
+            detail_fetched INTEGER NOT NULL DEFAULT 0,
+            detail_fetched_at TEXT DEFAULT '',
+            detail_file_path TEXT DEFAULT '',
+            detail_endpoint TEXT DEFAULT '',
+            first_seen_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            raw_list_json TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO announcements (uuid, category, subtype, title, first_seen_at, "
+        "updated_at, raw_list_json) VALUES ('u1', 'award', 'candidate_publicity', "
+        "'t', '2026-01-01', '2026-01-01', '{}')"
+    )
+    conn.commit()
+    conn.close()
+
+    with StateDB(db_path) as db:
+        columns = {row["name"] for row in db.conn.execute("PRAGMA table_info(announcements)")}
+        assert {
+            "detail_claim_owner",
+            "detail_claim_until",
+            "detail_skipped_reason",
+            "detail_skipped_at",
+        } <= columns
+        claimed = db.claim_details("w1", PAIRS, limit=5)
+        assert [row["uuid"] for row in claimed] == ["u1"]
+
+
+def test_detects_another_writer(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    with StateDB(db_path) as db:
+        _seed(db, 2)
+
+        def writer() -> None:
+            time.sleep(0.3)
+            with StateDB(db_path) as other:
+                rows = other.claim_details("other", PAIRS, limit=1)
+                other.mark_detail_skipped(rows[0]["uuid"], "并发写入")
+            time.sleep(0.6)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        assert db.detect_concurrent_writer(1.2) is True
+        thread.join()
+        assert db.detect_concurrent_writer(0.6) is False
+
+
+def test_list_writer_does_not_trigger_concurrent_detail_writer(tmp_path: Path) -> None:
+    """步骤一（assist --list-only）持续写列表索引时，不应阻塞步骤二并行编队启动。"""
+    db_path = tmp_path / "state.db"
+    with StateDB(db_path) as db:
+        _seed(db, 2)
+
+        def list_writer() -> None:
+            time.sleep(0.25)
+            with StateDB(db_path) as other:
+                other.upsert_list_items(
+                    [
+                        RawListItem(
+                            uuid="list-new-001",
+                            category="award",
+                            subtype="candidate_publicity",
+                            title="新列表项",
+                            publish_date="2026-12-01",
+                        )
+                    ]
+                )
+                other.record_list_page(
+                    category="award",
+                    subtype="candidate_publicity",
+                    page_num=2,
+                    total_count=100,
+                    total_pages=10,
+                    item_count=1,
+                )
+
+        thread = threading.Thread(target=list_writer)
+        thread.start()
+        assert db.detect_concurrent_writer(1.0) is False
+        thread.join()
+
+
+def test_legacy_detail_fetcher_triggers_concurrent_writer(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    with StateDB(db_path) as db:
+        _seed(db, 2)
+
+        def legacy_details() -> None:
+            time.sleep(0.25)
+            with StateDB(db_path) as other:
+                other.mark_detail_fetched(
+                    uuid="uuid-001",
+                    category="award",
+                    subtype="candidate_publicity",
+                    detail_file_path="data/raw/details/award/candidate_publicity/uu/uuid-001.json",
+                )
+
+        thread = threading.Thread(target=legacy_details)
+        thread.start()
+        assert db.detect_concurrent_writer(1.0) is True
+        thread.join()

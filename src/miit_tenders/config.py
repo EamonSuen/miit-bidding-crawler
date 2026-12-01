@@ -155,7 +155,10 @@ class AppConfig:
 
 
 def load_config(root_dir: Path | None = None, config_path: Path | None = None) -> AppConfig:
-    root = find_project_root(root_dir)
+    if root_dir is not None and (root_dir / "config" / "categories.yaml").exists():
+        root = root_dir.resolve()
+    else:
+        root = find_project_root(root_dir)
     cfg_file = config_path or (root / "config" / "categories.yaml")
     with cfg_file.open("r", encoding="utf-8") as fh:
         raw: dict[str, Any] = yaml.safe_load(fh)

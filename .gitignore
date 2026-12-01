@@ -32,6 +32,13 @@ logs/*
 *.jsonl
 *.log
 
+# VLESS 出口链接（含密钥，绝不入库）
+links.txt
+config/links.txt
+
+# Bundled Xray-core binary (downloaded on first use)
+tools/xray/
+
 # OS & editor files
 .DS_Store
 .vscode/

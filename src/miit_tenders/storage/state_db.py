@@ -6,7 +6,9 @@ import hashlib
 import json
 import math
 import sqlite3
+import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,10 @@ CREATE TABLE IF NOT EXISTS announcements (
     detail_fetched_at TEXT DEFAULT '',
     detail_file_path TEXT DEFAULT '',
     detail_endpoint TEXT DEFAULT '',
+    detail_claim_owner TEXT DEFAULT '',
+    detail_claim_until REAL DEFAULT 0,
+    detail_skipped_reason TEXT DEFAULT '',
+    detail_skipped_at TEXT DEFAULT '',
     first_seen_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     raw_list_json TEXT NOT NULL
@@ -53,6 +59,19 @@ CREATE TABLE IF NOT EXISTS list_pages (
     PRIMARY KEY (category, subtype, filter_hash, page_num)
 );
 
+CREATE TABLE IF NOT EXISTS list_page_coverage (
+    category TEXT NOT NULL,
+    subtype TEXT NOT NULL,
+    filter_hash TEXT NOT NULL,
+    page_size INTEGER NOT NULL,
+    page_num INTEGER NOT NULL,
+    total_count INTEGER,
+    total_pages INTEGER,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    captured_at TEXT NOT NULL,
+    PRIMARY KEY (category, subtype, filter_hash, page_size, page_num)
+);
+
 CREATE TABLE IF NOT EXISTS related_links (
     source_uuid TEXT NOT NULL,
     related_key TEXT NOT NULL,
@@ -65,6 +84,14 @@ CREATE TABLE IF NOT EXISTS related_links (
     raw_json TEXT NOT NULL,
     captured_at TEXT NOT NULL,
     PRIMARY KEY (source_uuid, related_key)
+);
+
+CREATE TABLE IF NOT EXISTS detail_workers (
+    owner TEXT PRIMARY KEY,
+    pid INTEGER,
+    host TEXT DEFAULT '',
+    started_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS learned_endpoints (
@@ -114,16 +141,79 @@ class ListProgress:
 class StateDB:
     """线程安全、支持 WAL 模式的 SQLite 断点续传状态库。"""
 
+    # 老库升级：缺哪列补哪列，不动已有数据
+    _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+        ("detail_claim_owner", "TEXT DEFAULT ''"),
+        ("detail_claim_until", "REAL DEFAULT 0"),
+        ("detail_skipped_reason", "TEXT DEFAULT ''"),
+        ("detail_skipped_at", "TEXT DEFAULT ''"),
+    )
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(db_path), timeout=30.0)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA busy_timeout=30000;")
+        self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.executescript(SCHEMA_SQL)
+        self._migrate_schema()
         self.conn.commit()
+
+    def _migrate_schema(self) -> None:
+        columns = {
+            str(row["name"]) for row in self.conn.execute("PRAGMA table_info(announcements)")
+        }
+        for name, ddl in self._MIGRATION_COLUMNS:
+            if name not in columns:
+                self.conn.execute(f"ALTER TABLE announcements ADD COLUMN {name} {ddl}")
+        # 索引必须在补列之后建，否则老库会因为没有该列而失败
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_announcements_claim "
+            "ON announcements (detail_fetched, detail_claim_until)"
+        )
+        # 首次升级：把已有 list_pages 回填到按 (page_size, page_num) 分键的覆盖表，
+        # 避免后续大页翻页覆盖历史小页记录导致断点回退。
+        has_cov = self.conn.execute("SELECT 1 FROM list_page_coverage LIMIT 1").fetchone()
+        if has_cov is None:
+            legacy_rows = self.conn.execute(
+                """
+                SELECT category, subtype, filter_hash, page_num, total_count,
+                       total_pages, item_count, request_body, captured_at
+                FROM list_pages
+                """
+            ).fetchall()
+            if legacy_rows:
+                to_insert = []
+                for row in legacy_rows:
+                    page = int(row["page_num"] or 0)
+                    items = max(int(row["item_count"] or 0), 0)
+                    size = _page_size_from_request_body(str(row["request_body"] or "")) or items
+                    if page > 0 and size > 0:
+                        to_insert.append(
+                            (
+                                row["category"],
+                                row["subtype"],
+                                row["filter_hash"],
+                                size,
+                                page,
+                                row["total_count"],
+                                row["total_pages"],
+                                items,
+                                row["captured_at"],
+                            )
+                        )
+                if to_insert:
+                    self.conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO list_page_coverage (
+                            category, subtype, filter_hash, page_size, page_num,
+                            total_count, total_pages, item_count, captured_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        to_insert,
+                    )
 
     def close(self) -> None:
         self.conn.close()
@@ -234,6 +324,7 @@ class StateDB:
             if isinstance(request_body, (dict, list))
             else str(request_body or "")
         )
+        now = utc_now_iso()
         self.conn.execute(
             """
             INSERT INTO list_pages (
@@ -259,9 +350,35 @@ class StateDB:
                 item_count,
                 request_url,
                 body_str,
-                utc_now_iso(),
+                now,
             ),
         )
+        size = _page_size_from_request_body(body_str) or max(int(item_count or 0), 0)
+        if page_num > 0 and size > 0:
+            self.conn.execute(
+                """
+                INSERT INTO list_page_coverage (
+                    category, subtype, filter_hash, page_size, page_num,
+                    total_count, total_pages, item_count, captured_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(category, subtype, filter_hash, page_size, page_num) DO UPDATE SET
+                    total_count = excluded.total_count,
+                    total_pages = excluded.total_pages,
+                    item_count = excluded.item_count,
+                    captured_at = excluded.captured_at
+                """,
+                (
+                    category,
+                    subtype,
+                    filter_hash,
+                    size,
+                    page_num,
+                    total_count,
+                    total_pages,
+                    max(int(item_count or 0), 0),
+                    now,
+                ),
+            )
         self.conn.commit()
 
     def mark_detail_fetched(
@@ -317,6 +434,10 @@ class StateDB:
                     publish_date = CASE WHEN ? != '' AND publish_date = '' THEN ? ELSE publish_date END,
                     bid_id = CASE WHEN ? != '' THEN ? ELSE bid_id END,
                     bid_package_id = CASE WHEN ? != '' THEN ? ELSE bid_package_id END,
+                    detail_claim_owner = '',
+                    detail_claim_until = 0,
+                    detail_skipped_reason = '',
+                    detail_skipped_at = '',
                     updated_at = ?
                 WHERE uuid = ?
                 """,
@@ -357,8 +478,11 @@ class StateDB:
         category: str | None = None,
         subtype: str | None = None,
         limit: int | None = None,
+        include_skipped: bool = False,
     ) -> list[dict[str, Any]]:
         clauses = ["detail_fetched = 0"]
+        if not include_skipped:
+            clauses.append("COALESCE(detail_skipped_reason, '') = ''")
         params: list[Any] = []
         if category:
             clauses.append("category = ?")
@@ -367,7 +491,8 @@ class StateDB:
             clauses.append("subtype = ?")
             params.append(subtype)
         sql = f"""
-            SELECT uuid, category, subtype, title, publish_date, bid_id, bid_package_id
+            SELECT uuid, category, subtype, title, publish_date, bid_id, bid_package_id,
+                   detail_file_path
             FROM announcements
             WHERE {' AND '.join(clauses)}
             ORDER BY publish_date DESC, first_seen_at ASC
@@ -377,6 +502,324 @@ class StateDB:
             params.append(limit)
         rows = self.conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 领取式任务队列（多进程并行补采时保证同一条公告只被一个进程下载）
+    # ------------------------------------------------------------------
+    # -- 工作进程心跳：区分「新版领取式进程」与「旧版单进程」 ---------------
+    def register_detail_worker(self, owner: str, *, pid: int, host: str = "") -> None:
+        now = utc_now_iso()
+        self.conn.execute(
+            """
+            INSERT INTO detail_workers (owner, pid, host, started_at, heartbeat_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(owner) DO UPDATE SET
+                pid = excluded.pid,
+                host = excluded.host,
+                heartbeat_at = excluded.heartbeat_at
+            """,
+            [owner, int(pid), host[:80], now, now],
+        )
+        self.conn.commit()
+
+    def touch_detail_worker(self, owner: str) -> None:
+        self.conn.execute(
+            "UPDATE detail_workers SET heartbeat_at = ? WHERE owner = ?",
+            [utc_now_iso(), owner],
+        )
+        self.conn.commit()
+
+    def unregister_detail_worker(self, owner: str) -> None:
+        self.conn.execute("DELETE FROM detail_workers WHERE owner = ?", [owner])
+        self.conn.commit()
+
+    def active_detail_workers(self, ttl_seconds: float = 120.0) -> list[dict[str, Any]]:
+        """返回 ``ttl_seconds`` 内仍有心跳的补采进程（按心跳时间倒序）。"""
+        cutoff = (
+            datetime.now().astimezone() - timedelta(seconds=max(0.0, ttl_seconds))
+        ).isoformat(timespec="seconds")
+        rows = self.conn.execute(
+            """
+            SELECT owner, pid, host, started_at, heartbeat_at
+            FROM detail_workers WHERE heartbeat_at >= ?
+            ORDER BY heartbeat_at DESC
+            """,
+            [cutoff],
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _detail_write_signature(self) -> tuple[Any, ...]:
+        """仅采样详情状态列的写签名，避免把步骤一列表写入误判为旧版 details。"""
+        row = self.conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN detail_fetched = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(MAX(detail_fetched_at), ''),
+                COALESCE(SUM(CASE WHEN COALESCE(detail_skipped_reason, '') != '' THEN 1 ELSE 0 END), 0),
+                COALESCE(MAX(detail_skipped_at), ''),
+                COALESCE(SUM(CASE WHEN COALESCE(detail_claim_owner, '') != '' THEN 1 ELSE 0 END), 0)
+            FROM announcements
+            """
+        ).fetchone()
+        return tuple(row) if row is not None else ()
+
+    def detect_concurrent_writer(self, window: float = 3.0) -> bool:
+        """检测是否有别的进程正在写入公告详情状态。
+
+        只比对详情采集相关列（已采数/跳过数/领取数与时间戳），因此与步骤一
+        ``assist --list-only`` 并行写列表索引时不会误报，仅拦截未登记心跳
+        却在拉取全文的旧版单进程 ``details``。
+        """
+        try:
+            before = self._detail_write_signature()
+        except sqlite3.Error:
+            return False
+        time.sleep(max(0.5, float(window)))
+        try:
+            after = self._detail_write_signature()
+        except sqlite3.Error:
+            return False
+        return before != after
+
+    def claim_details(
+        self,
+        owner: str,
+        pairs: list[tuple[str, str]],
+        *,
+        limit: int,
+        lease_seconds: float = 900.0,
+    ) -> list[dict[str, Any]]:
+        """原子领取一批待采公告。
+
+        - 已采（``detail_fetched=1``）与已永久跳过（有 ``detail_skipped_reason``）的不领取；
+        - 任何未过期租约（含本进程自己已领取的）都不会被重复领取；
+        - 租约已过期的（进程异常退出）自动回到队列。
+        """
+        if not pairs or limit <= 0:
+            return []
+        now_ts = time.time()
+        deadline = now_ts + max(0.0, float(lease_seconds))
+        pair_clause = " OR ".join("(category = ? AND subtype = ?)" for _ in pairs)
+        pair_params: list[Any] = []
+        for category, subtype in pairs:
+            pair_params.extend([category, subtype])
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self.conn.execute(
+                f"""
+                SELECT uuid, category, subtype, title, publish_date, bid_id,
+                       bid_package_id, detail_file_path
+                FROM announcements
+                WHERE detail_fetched = 0
+                  AND COALESCE(detail_skipped_reason, '') = ''
+                  AND (
+                        COALESCE(detail_claim_owner, '') = ''
+                     OR COALESCE(detail_claim_until, 0) < ?
+                  )
+                  AND ({pair_clause})
+                ORDER BY publish_date DESC, first_seen_at ASC, uuid ASC
+                LIMIT ?
+                """,
+                [now_ts, *pair_params, limit],
+            ).fetchall()
+            if rows:
+                uuids = [str(row["uuid"]) for row in rows]
+                placeholders = ",".join("?" for _ in uuids)
+                self.conn.execute(
+                    f"""
+                    UPDATE announcements
+                    SET detail_claim_owner = ?, detail_claim_until = ?
+                    WHERE uuid IN ({placeholders}) AND detail_fetched = 0
+                    """,
+                    [owner, deadline, *uuids],
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return [dict(row) for row in rows]
+
+    def renew_detail_claims(
+        self, owner: str, uuids: list[str], lease_seconds: float = 300.0
+    ) -> int:
+        """续租：长耗时批次进行中防止任务被别的进程抢走。"""
+        if not owner or not uuids:
+            return 0
+        placeholders = ",".join("?" for _ in uuids)
+        cur = self.conn.execute(
+            f"""
+            UPDATE announcements SET detail_claim_until = ?
+            WHERE detail_claim_owner = ? AND uuid IN ({placeholders})
+            """,
+            [time.time() + max(0.0, float(lease_seconds)), owner, *uuids],
+        )
+        self.conn.commit()
+        return cur.rowcount or 0
+
+    def release_detail_claims(self, owner: str, uuids: list[str] | None = None) -> int:
+        """释放领取（正常退出、请求失败或 Ctrl+C 时调用）。"""
+        if not owner:
+            return 0
+        if uuids:
+            placeholders = ",".join("?" for _ in uuids)
+            cur = self.conn.execute(
+                f"""
+                UPDATE announcements
+                SET detail_claim_owner = '', detail_claim_until = 0
+                WHERE detail_claim_owner = ? AND uuid IN ({placeholders})
+                """,
+                [owner, *uuids],
+            )
+        else:
+            cur = self.conn.execute(
+                """
+                UPDATE announcements
+                SET detail_claim_owner = '', detail_claim_until = 0
+                WHERE detail_claim_owner = ?
+                """,
+                [owner],
+            )
+        self.conn.commit()
+        return cur.rowcount or 0
+
+    def mark_detail_skipped(self, uuid: str, reason: str) -> None:
+        """永久跳过某条公告（如服务端 5MB 上限），避免每次运行重复下载。"""
+        self.conn.execute(
+            """
+            UPDATE announcements
+            SET detail_skipped_reason = ?, detail_skipped_at = ?,
+                detail_claim_owner = '', detail_claim_until = 0, updated_at = ?
+            WHERE uuid = ?
+            """,
+            [reason[:200], utc_now_iso(), utc_now_iso(), uuid],
+        )
+        self.conn.commit()
+
+    def clear_detail_skips(self, pairs: list[tuple[str, str]] | None = None) -> int:
+        if not pairs:
+            cur = self.conn.execute(
+                """
+                UPDATE announcements
+                SET detail_skipped_reason = '', detail_skipped_at = ''
+                WHERE COALESCE(detail_skipped_reason, '') != ''
+                """
+            )
+        else:
+            pair_clause = " OR ".join("(category = ? AND subtype = ?)" for _ in pairs)
+            params: list[Any] = []
+            for category, subtype in pairs:
+                params.extend([category, subtype])
+            cur = self.conn.execute(
+                f"""
+                UPDATE announcements
+                SET detail_skipped_reason = '', detail_skipped_at = ''
+                WHERE COALESCE(detail_skipped_reason, '') != '' AND ({pair_clause})
+                """,
+                params,
+            )
+        self.conn.commit()
+        return cur.rowcount or 0
+
+    def count_detail_skips(self, pairs: list[tuple[str, str]]) -> int:
+        if not pairs:
+            return 0
+        pair_clause = " OR ".join("(category = ? AND subtype = ?)" for _ in pairs)
+        params: list[Any] = []
+        for category, subtype in pairs:
+            params.extend([category, subtype])
+        row = self.conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM announcements
+            WHERE COALESCE(detail_skipped_reason, '') != '' AND ({pair_clause})
+            """,
+            params,
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def reconcile_detail_state(
+        self,
+        raw_store: Any,
+        pairs: list[tuple[str, str]] | None = None,
+    ) -> dict[str, int]:
+        """下载前后的一次性对账，防止重复下载或漏采。
+
+        1. 库里标记「已采」但 raw 文件不存在 → 退回待采（重新下载）；
+        2. raw 文件已存在但库里仍未标记（上次保存后进程被杀） → 直接补标记，不再联网。
+        """
+        root = self.db_path.parents[2]
+        pair_clause = ""
+        pair_params: list[Any] = []
+        if pairs:
+            pair_clause = " AND (" + " OR ".join(
+                "(category = ? AND subtype = ?)" for _ in pairs
+            ) + ")"
+            for category, subtype in pairs:
+                pair_params.extend([category, subtype])
+
+        now = utc_now_iso()
+        reset = 0
+        for row in self.conn.execute(
+            f"""
+            SELECT uuid, detail_file_path FROM announcements
+            WHERE detail_fetched = 1{pair_clause}
+            """,
+            pair_params,
+        ).fetchall():
+            relative = str(row["detail_file_path"] or "")
+            path = Path(relative)
+            if relative and not path.is_absolute():
+                path = root / path
+            if relative and path.exists():
+                continue
+            self.conn.execute(
+                """
+                UPDATE announcements
+                SET detail_fetched = 0, detail_fetched_at = '', detail_file_path = '',
+                    updated_at = ?
+                WHERE uuid = ?
+                """,
+                [now, row["uuid"]],
+            )
+            reset += 1
+
+        absorbed = 0
+        for row in self.conn.execute(
+            f"""
+            SELECT uuid, category, subtype FROM announcements
+            WHERE detail_fetched = 0
+              AND COALESCE(detail_skipped_reason, '') = ''
+              {pair_clause}
+            """,
+            pair_params,
+        ).fetchall():
+            path = raw_store.detail_path_for(row["category"], row["subtype"], row["uuid"])
+            if not path.exists():
+                continue
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if str(payload.get("uuid") or "") != str(row["uuid"]):
+                continue
+            try:
+                stored = str(path.relative_to(root))
+            except ValueError:
+                stored = str(path)
+            self.conn.execute(
+                """
+                UPDATE announcements
+                SET detail_fetched = 1, detail_fetched_at = ?, detail_file_path = ?,
+                    detail_claim_owner = '', detail_claim_until = 0, updated_at = ?
+                WHERE uuid = ?
+                """,
+                [now, stored, now, row["uuid"]],
+            )
+            absorbed += 1
+
+        self.conn.commit()
+        return {"reset_missing_file": reset, "absorbed_existing_file": absorbed}
+
 
     def upsert_related_links(
         self, source_uuid: str, related_items: list[dict[str, Any]]
@@ -504,12 +947,14 @@ class StateDB:
 
         页号只有在页大小一致时才可比较；修改单页条数后，同样的页号
         指向完全不同的记录区间，因此统一换算为已覆盖记录条数。
+        若历史记录从偏移 0 起连续覆盖后存在跳空孤岛，返回连续覆盖前沿
+        而非最高孤岛偏移，防止续采直接跳过中间缺口。
         """
         if filter_hash is None:
             rows = self.conn.execute(
                 """
-                SELECT page_num, item_count, total_pages, total_count, request_body
-                FROM list_pages
+                SELECT page_num, page_size, item_count, total_pages, total_count, captured_at
+                FROM list_page_coverage
                 WHERE category = ? AND subtype = ?
                 """,
                 (category, subtype),
@@ -517,38 +962,73 @@ class StateDB:
         else:
             rows = self.conn.execute(
                 """
-                SELECT page_num, item_count, total_pages, total_count, request_body
-                FROM list_pages
+                SELECT page_num, page_size, item_count, total_pages, total_count, captured_at
+                FROM list_page_coverage
                 WHERE category = ? AND subtype = ? AND filter_hash = ?
                 """,
                 (category, subtype, filter_hash),
             ).fetchall()
-        best: ListProgress | None = None
+        entries: list[tuple[int, int, str, ListProgress]] = []
+        by_page: dict[int, list[tuple[int, str]]] = {}
+        by_size: dict[int, list[tuple[int, str]]] = {}
         for row in rows:
             page = int(row["page_num"] or 0)
             if page <= 0:
                 continue
             items = max(int(row["item_count"] or 0), 0)
-            size = _page_size_from_request_body(str(row["request_body"] or ""))
-            if size <= 0:
-                # 老记录没有请求体时，整页的 item_count 等同于页大小
-                size = items
+            size = int(row["page_size"] or 0) or items
             if size <= 0:
                 continue
-            covered = (page - 1) * size + items
+            captured_at = str(row["captured_at"] or "")
+            start = (page - 1) * size
+            covered = start + items
             total_pages = int(row["total_pages"]) if row["total_pages"] else None
             total_count = int(row["total_count"]) if row["total_count"] else None
             if total_pages is None and total_count and size > 0:
                 total_pages = math.ceil(total_count / size)
-            if best is None or covered > best.covered:
-                best = ListProgress(
-                    last_page=page,
-                    page_size=size,
-                    covered=covered,
-                    total_pages=total_pages,
-                    total_count=total_count,
-                )
-        return best
+            prog = ListProgress(
+                last_page=page,
+                page_size=size,
+                covered=covered,
+                total_pages=total_pages,
+                total_count=total_count,
+            )
+            entries.append((start, covered, captured_at, prog))
+            by_page.setdefault(page, []).append((size, captured_at))
+            by_size.setdefault(size, []).append((page, captured_at))
+        if not entries:
+            return None
+
+        # 合并覆盖区间 [start, end)；兼容从老版 list_pages 迁移过来的历史同页号覆盖
+        intervals: list[tuple[int, int]] = [(s, e) for s, e, _ts, _p in entries]
+        for size, page_items in by_size.items():
+            page_items.sort(key=lambda item: item[0])
+            for (p_prev, ts_prev), (p_next, ts_next) in zip(page_items, page_items[1:]):
+                if p_next <= p_prev + 1:
+                    continue
+                floor_ts = min(ts_prev, ts_next)
+                if all(
+                    q in by_page
+                    and any(sz != size and ts >= floor_ts for sz, ts in by_page[q])
+                    for q in range(p_prev + 1, p_next)
+                ):
+                    intervals.append((p_prev * size, (p_next - 1) * size))
+
+        intervals.sort()
+        merged: list[tuple[int, int]] = []
+        for start, end in intervals:
+            if not merged or start > merged[-1][1]:
+                merged.append((start, end))
+            else:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+
+        if merged[0][0] == 0:
+            frontier = merged[0][1]
+            at_frontier = [prog for _s, end, _ts, prog in entries if end == frontier]
+            if at_frontier:
+                return max(at_frontier, key=lambda p: (p.page_size, p.last_page))
+
+        return max((prog for _s, _e, _ts, prog in entries), key=lambda p: (p.covered, p.page_size))
 
     def count_details_progress(
         self, pairs: list[tuple[str, str]]
@@ -578,8 +1058,8 @@ class StateDB:
         """按最近一次采集使用的页大小汇总当前栏目最大页进度（用于状态看板展示）。"""
         rows = self.conn.execute(
             """
-            SELECT page_num, item_count, total_pages, total_count, request_body
-            FROM list_pages
+            SELECT page_num, page_size, item_count, total_pages, total_count
+            FROM list_page_coverage
             WHERE category = ? AND subtype = ?
             ORDER BY captured_at DESC, rowid DESC
             """,
@@ -592,7 +1072,7 @@ class StateDB:
             if page <= 0:
                 continue
             items = max(int(row["item_count"] or 0), 0)
-            size = _page_size_from_request_body(str(row["request_body"] or "")) or items
+            size = int(row["page_size"] or 0) or items
             if size <= 0:
                 continue
             if active_size == 0:

@@ -109,6 +109,48 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/miit-tenders details --target termination --limit 0 --follow             # 招标终止公告
 ```
 
+#### 多 IP 并行全文补采（可选，`--links`）
+
+站点对同一出口 IP 的并发请求容易出现验证冲突与限流。把若干条 VLESS 链接写进一个文本文件（每行一条，`#` 开头为注释），每条链路承担一个补采进程：
+
+```bash
+# links.txt 放在项目根目录，每行一条 vless:// 链接（该文件已被 .gitignore 忽略）
+.venv/bin/miit-tenders details --target all --limit 0 --follow --links links.txt
+
+# 也可以省略 --links：自动读取 ./links.txt 或 ./config/links.txt
+.venv/bin/miit-tenders details --target all --limit 0 --follow
+```
+
+- 自动用 `tools/xray/xray` 起一个多端口出口网关（首次缺失会自动下载），每条链路对应独立的 SOCKS5 端口（默认 `21000` 起，HTTP 端口为 `+1000`）；启动后逐条探测出口 IP，只把可用链路投入采集。
+- 每条可用链路拉起一个 `details` 工作进程，各自使用独立浏览器配置目录与出口 IP；`--workers N` 可只启用其中 N 条。
+- **下载前**：工作进程通过 SQLite 原子领取任务（`claim_details` + 租约），同一条公告同一时刻只属于一个进程；领取后先看 `data/raw/details/` 是否已有同 UUID 文件，已有则直接补标记、不再联网。
+- **下载后**：落盘与标记一次完成；接口未返回正文、服务端 5MB 超限等记录写入**持久跳过**标记，后续运行与其他进程都不会重复下载（`--retry-skipped` 可重置）。
+- **异常恢复**：Ctrl+C 或进程崩溃会释放/过期租约，任务自动回到队列；`--reconcile` 可做一次全量对账，修复「库标记已采但文件缺失」与「文件已存在但库未标记」。
+- `--keep-gateway` 在补采结束后保留网关，供其他程序继续复用；不加时网关随本次补采一起启动/停止，链接集合变化会自动按新链接重启。
+
+#### 任务是怎么分到各 IP 的
+
+不是按 IP 切成固定区间，而是「共享队列 + 领取租约」：
+
+- 所有工作进程从同一个 SQLite 队列领取，排序为「发布时间新 → 旧」，谁先空出谁先领；
+- 单次最多领 `max(并发×4, 20)` 条，逐小批处理，处理完再领下一批，所以快的 IP 自然多干、慢的少干，不会出现某个 IP 分到的全是最慢的公告；
+- 领取即写租约（900 秒，每次请求前续租），其他进程拿不到同一条；进程崩溃后租约过期（15 分钟）自动回到队列；
+- `--limit N` 时按进程数平均分（余数给排在前面的进程）作为各进程上限，总量仍以 N 为准；
+- 重复下载由三层拦截：领取时排除已采/已跳过/被他人持有；落盘前检查 `data/raw/details/` 是否已有同 UUID 文件；失败记录写持久跳过标记。
+
+网关也可单独启动，给任意程序做 IP 分流：
+
+```bash
+.venv/bin/miit-tenders egress up --links links.txt   # 启动（每条链路一组端口）
+.venv/bin/miit-tenders egress status --probe         # 查看各链路出口 IP
+.venv/bin/miit-tenders egress down                   # 停止
+
+curl --proxy socks5h://127.0.0.1:21000 https://ipinfo.io/ip
+export ALL_PROXY=socks5h://127.0.0.1:21001          # 或改用 HTTP 代理 127.0.0.1:21101
+```
+
+> 网关配置（内含链接密钥）写在 `data/state/egress/`，运行日志在 `logs/egress.log`，均已被 `.gitignore` 忽略；链接文件路径也可用 `MIIT_EGRESS_LINKS` 环境变量指定。
+
 ---
 
 ## 三、数据清洗与进度查看
@@ -178,6 +220,14 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 | `--delay-max S` | `1.2` | 每次请求后的最大间隔秒数 |
 | `--channel NAME` | `chrome` | 浏览器通道（`chrome` / `chromium`） |
 | `--profile-name NAME` | `details-worker` | 独立浏览器配置目录名（与步骤 1 隔离，避免目录锁冲突） |
+| `--proxy URL` | 空 | 单进程出口代理，如 `socks5://127.0.0.1:21000` |
+| `--links PATH` | 自动找 `links.txt` | VLESS 链接文件：自动启动出口网关并按链路数多进程并行 |
+| `--link URI` | 空 | 直接给出一条 VLESS 链接，可重复传入（与 `--links` 等价） |
+| `--workers N` | `0` | 并行工作进程数，`0` 表示等于可用链路数 |
+| `--base-port N` | `21000` | 出口网关 SOCKS5 起始端口（HTTP 端口为 `+1000`） |
+| `--keep-gateway` | 关闭 | 并行补采结束后保留出口网关 |
+| `--retry-skipped` | 关闭 | 重置历史上被永久跳过的公告并重新尝试 |
+| `--reconcile` | 关闭 | 补采前做一次 raw 文件与状态库的双向对账 |
 
 ### 清洗导出：`clean` 参数
 
@@ -188,6 +238,14 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 | `--include-list-only` | 关闭 | 将仅采集列表、尚未拉取正文的记录也写入公告主表 |
 | `--no-xlsx` | 关闭 | 跳过 Excel（`.xlsx`）汇总簿导出，大数据集时可提速 |
 | `--no-parquet` | 关闭 | 跳过 Parquet 文件导出 |
+
+### 出口网关：`egress` 参数
+
+| 子命令 | 说明 |
+| :--- | :--- |
+| `egress up --links PATH` / `--link URI` | 启动网关：每条链路一个 SOCKS5 端口（`--base-port` 起）与一个 HTTP 端口（`+1000`），并探测出口 IP |
+| `egress status [--probe]` | 查看运行状态与各链路出口 IP；`--probe` 重新探测 |
+| `egress down` | 停止网关 |
 
 > 默认采集节奏和导出作者配置也可在 `config/categories.yaml` 中统一修改。
 

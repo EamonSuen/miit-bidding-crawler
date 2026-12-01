@@ -23,6 +23,7 @@ TITLE_KEYS = (
 DATE_KEYS = (
     "publishDate",
     "publishTime",
+    "issueDate",
     "issueTime",
     "publicityDate",
     "publicityStartTime",
@@ -341,8 +342,8 @@ class ResponseRouter:
         if not isinstance(raw_list, list):
             return None
 
-        # 排除专家入库等非招中标公示列表（除非用户显式处于招中标上下文外）
-        if "gatewayExpert" in url and not active_subtype:
+        # 排除专家入库等非招中标公示列表
+        if "gatewayExpert" in url:
             return None
 
         page_num = self._safe_int(

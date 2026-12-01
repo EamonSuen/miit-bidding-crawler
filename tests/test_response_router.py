@@ -93,3 +93,39 @@ def test_route_detail_and_related_and_list() -> None:
     assert len(res_list.list_items) == 1
     assert res_list.list_items[0].uuid == "item-1"
     assert res_list.list_items[0].publish_date == "2026-12-01"
+
+
+def test_bid_bulletin_parses_issue_date_and_ignores_expert_list() -> None:
+    r = _router()
+    res_bid = r.classify_and_parse(
+        url="https://txzbgl.miit.gov.cn/zbtb/gateway/gatewayPublicity/bidBulletinList",
+        payload={
+            "code": 0,
+            "page": {
+                "totalCount": 100,
+                "pageSize": 15,
+                "totalPage": 7,
+                "currPage": 1,
+                "list": [
+                    {
+                        "uuid": "bid-1",
+                        "title": "某省通信管道工程招标公告",
+                        "issueDate": 1796046788208,
+                    }
+                ],
+            },
+        },
+        active_category="bid",
+        active_subtype="bid_bulletin",
+    )
+    assert res_bid.kind == "list"
+    assert len(res_bid.list_items) == 1
+    assert res_bid.list_items[0].publish_date == "2026-11-30"
+
+    res_expert = r.classify_and_parse(
+        url="https://txzbgl.miit.gov.cn/zbtb/gateway/gatewayExpert/getExpertWarehousingList",
+        payload={"code": 0, "page": {"currPage": 1, "list": [{"uuid": "exp-1"}]}},
+        active_category="award",
+        active_subtype="candidate_publicity",
+    )
+    assert res_expert.kind == "ignored"

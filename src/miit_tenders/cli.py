@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -22,7 +24,20 @@ from rich.table import Table
 
 from miit_tenders.cleaning import CleaningPipeline
 from miit_tenders.collector import BrowserCollector
-from miit_tenders.config import load_config
+from miit_tenders.config import AppConfig, load_config
+from miit_tenders.net import (
+    DEFAULT_BASE_PORT,
+    EgressGateway,
+    GatewayError,
+    render_slots,
+)
+from miit_tenders.net.socks_probe import fetch_egress_ip
+from miit_tenders.net.vless import (
+    ProxyEndpoint,
+    load_links_file,
+    merge_endpoints,
+    parse_links,
+)
 from miit_tenders.storage import StateDB
 
 
@@ -171,6 +186,65 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.2,
         help="每次请求后的最大间隔秒数（默认 1.2）",
     )
+    p_details.add_argument(
+        "--proxy",
+        default="",
+        help="出口代理（如 socks5://127.0.0.1:21000），单进程补采时使用",
+    )
+    p_details.add_argument(
+        "--links",
+        default="",
+        help="代理链接文件（每行一条 vless:// 或 ss://）：自动启动出口网关并按链路数并行补采",
+    )
+    p_details.add_argument(
+        "--link",
+        action="append",
+        default=None,
+        help="直接给出一条 vless:// 或 ss:// 链接，可重复传入（与 --links 等价）",
+    )
+    p_details.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="并行工作进程数（默认等于可用链路数，每条链路一个出口 IP）",
+    )
+    p_details.add_argument(
+        "--base-port",
+        type=int,
+        default=DEFAULT_BASE_PORT,
+        help=f"出口网关 SOCKS5 起始端口（默认 {DEFAULT_BASE_PORT}）",
+    )
+    p_details.add_argument(
+        "--keep-gateway",
+        action="store_true",
+        help="并行补采结束后保留出口网关，便于复用或人工检查",
+    )
+    p_details.add_argument(
+        "--retry-skipped",
+        action="store_true",
+        help="重新尝试历史上被永久跳过的公告（如超过 5MB 的记录）",
+    )
+    p_details.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="补采前对账：本地已有 raw 文件直接补标记，库里标记已采但文件缺失的退回待采",
+    )
+    p_details.add_argument(
+        "--direct",
+        action="store_true",
+        help="强制使用本机直连（忽略 links.txt 与 MIIT_EGRESS_LINKS），可与代理编队同时运行共享队列",
+    )
+    p_details.add_argument(
+        "--headless",
+        action="store_true",
+        help="无头后台运行浏览器（并行编队默认开启）",
+    )
+    p_details.add_argument(
+        "--headed",
+        action="store_true",
+        help="并行编队模式下仍显示浏览器窗口",
+    )
+    p_details.add_argument("--worker-label", default="", help=argparse.SUPPRESS)
 
     # 4. clean: 结构化清洗导出
     p_clean = subparsers.add_parser(
@@ -194,6 +268,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 5. status: 采集状态看板
     subparsers.add_parser("status", help="查看各栏目已索引数量、全文进度与断点页码")
+
+    # 6. egress: 多链路出口网关
+    p_egress = subparsers.add_parser(
+        "egress",
+        help="把 VLESS 链接变成本地多组 SOCKS5/HTTP 端口，供任意程序按 IP 分流",
+    )
+    egress_sub = p_egress.add_subparsers(dest="egress_cmd", required=True)
+    p_egress_up = egress_sub.add_parser(
+        "up", help="启动出口网关（每条链路一个出口 IP，对应一组本地端口）"
+    )
+    p_egress_up.add_argument(
+        "--links", default="", help="VLESS 链接文件（每行一条，支持 # 注释）"
+    )
+    p_egress_up.add_argument(
+        "--link", action="append", default=None, help="直接给出一条 VLESS 链接，可重复传入"
+    )
+    p_egress_up.add_argument(
+        "--base-port",
+        type=int,
+        default=DEFAULT_BASE_PORT,
+        help=f"SOCKS5 起始端口（HTTP 端口为起始端口 +1000，默认 {DEFAULT_BASE_PORT}）",
+    )
+    p_egress_status = egress_sub.add_parser("status", help="查看网关状态与各链路出口 IP")
+    p_egress_status.add_argument("--probe", action="store_true", help="重新探测出口 IP")
+    egress_sub.add_parser("down", help="停止出口网关")
 
     return parser
 
@@ -252,15 +351,148 @@ def _cmd_status(root: Path | None, console: Console) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------
+# 出口网关（VLESS → 本地 SOCKS5/HTTP）
+# ----------------------------------------------------------------------
+DEFAULT_LINK_FILES: tuple[str, ...] = ("links.txt", "config/links.txt")
+
+
+def _collect_endpoints(
+    args: argparse.Namespace,
+    console: Console,
+    root: Path | None = None,
+    *,
+    auto_discover: bool = True,
+) -> tuple[list[ProxyEndpoint], list[str]]:
+    """从 --links 文件、--link 参数、MIIT_EGRESS_LINKS 或默认 links.txt 收集链接。"""
+    endpoints: list[ProxyEndpoint] = []
+    errors: list[str] = []
+
+    links_path = str(
+        getattr(args, "links", "") or os.environ.get("MIIT_EGRESS_LINKS", "") or ""
+    ).strip()
+    if (
+        not links_path
+        and root is not None
+        and auto_discover
+        and not os.environ.get("MIIT_FLEET_CHILD")
+    ):
+        for candidate in DEFAULT_LINK_FILES:
+            path = root / candidate
+            if path.exists():
+                links_path = str(path)
+                console.print(f"[dim]使用链接文件：{path}[/dim]")
+                break
+    if links_path:
+        try:
+            loaded, errs = load_links_file(Path(links_path).expanduser())
+        except (FileNotFoundError, OSError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            loaded, errs = [], []
+        endpoints.extend(loaded)
+        errors.extend(errs)
+
+    raw_links = getattr(args, "link", None) or []
+    if raw_links:
+        loaded, errs = parse_links("\n".join(raw_links))
+        endpoints.extend(loaded)
+        errors.extend(errs)
+
+    return merge_endpoints(endpoints), errors
+
+
+def _report_proxy_egress(proxy: str, console: Console) -> None:
+    """单进程使用 --proxy 时，先探测一下这个代理的出口 IP。"""
+    from urllib.parse import urlsplit
+
+    if not proxy.lower().startswith(("socks5://", "socks5h://")):
+        return
+    try:
+        parts = urlsplit(proxy)
+        host = parts.hostname or "127.0.0.1"
+        port = parts.port or 1080
+        result = fetch_egress_ip(host, port, timeout=10.0)
+    except Exception as exc:  # noqa: BLE001 - 探测失败不阻塞补采
+        console.print(f"[yellow]出口探测失败（{exc}），仍按指定代理继续。[/yellow]")
+        return
+    console.print(
+        f"[green]当前出口 IP：{result.ip}[/green]（{result.latency_ms:.0f} ms，{proxy}）"
+    )
+
+
+def _cmd_egress(args: argparse.Namespace, cfg: AppConfig, console: Console) -> int:
+    action = getattr(args, "egress_cmd", "")
+
+    if action == "down":
+        if EgressGateway.stop_state(cfg.root_dir):
+            console.print("[green]出口网关已停止。[/green]")
+        else:
+            console.print("[yellow]出口网关未在运行。[/yellow]")
+        return 0
+
+    if action == "status":
+        state = EgressGateway.running_state(cfg.root_dir)
+        if state is None:
+            console.print(
+                "[yellow]出口网关未在运行。用 `miit-tenders egress up --links links.txt` 启动。[/yellow]"
+            )
+            return 0
+        slots = EgressGateway.slots_from_state(state)
+        if args.probe:
+            slots = EgressGateway.probe_state(state)
+            state["slots"] = [slot.to_dict() for slot in slots]
+            (
+                cfg.root_dir / "data" / "state" / "egress" / "state.json"
+            ).write_text(
+                json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        console.print(
+            f"[cyan]出口网关运行中（pid {state.get('pid')}，"
+            f"启动于 {state.get('started_at', '-')}）[/cyan]"
+        )
+        console.print(render_slots(slots, title="出口链路"))
+        return 0
+
+    # up
+    endpoints, errors = _collect_endpoints(args, console, cfg.root_dir)
+    for err in errors[:5]:
+        console.print(f"[yellow]忽略无效链接：{err}[/yellow]")
+    if not endpoints:
+        console.print(
+            f"[red]没有解析到可用的 VLESS 链接：把链接每行一条写进 "
+            f"{cfg.root_dir / 'links.txt'}，或用 --links/--link 指定。[/red]"
+        )
+        return 2
+    gateway = EgressGateway(
+        cfg.root_dir, endpoints, base_port=args.base_port, console=console
+    )
+    try:
+        slots = gateway.start(probe=True)
+    except GatewayError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+    console.print(render_slots(slots, title="出口链路"))
+    console.print("[bold]任意程序接入方式：[/bold]")
+    for slot in slots[:2]:
+        console.print(f"  export ALL_PROXY={slot.socks_url}")
+    console.print(
+        "  `miit-tenders egress status` 查看，`miit-tenders egress down` 停止。"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    console = Console()
+    console = Console(soft_wrap=bool(os.environ.get("MIIT_FLEET_CHILD")))
     cfg = load_config(args.root)
     _setup_logging(cfg.logs_dir, args.verbose)
 
     if args.command == "status":
         return _cmd_status(args.root, console)
+
+    if args.command == "egress":
+        return _cmd_egress(args, cfg, console)
 
     def _parse_pair(raw: str) -> tuple[int, int] | None:
         if not raw or "," not in raw:
@@ -303,10 +535,55 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "details":
+        is_fleet_child = bool(os.environ.get("MIIT_FLEET_CHILD"))
+        proxy = (args.proxy or "").strip()
+        explicit_links = bool(args.links or args.link)
+        if not args.direct and not is_fleet_child and (explicit_links or not proxy):
+            endpoints, errors = _collect_endpoints(
+                args, console, cfg.root_dir, auto_discover=not proxy
+            )
+            for err in errors[:5]:
+                console.print(f"[yellow]忽略无效链接：{err}[/yellow]")
+            if not endpoints and explicit_links:
+                console.print(
+                    "[red]--links/--link 中没有解析出可用的 VLESS 链接，已中止（不会退回直连）。[/red]"
+                )
+                return 2
+            if endpoints:
+                from miit_tenders.collector.detail_fleet import run_fleet
+
+                return run_fleet(
+                    cfg,
+                    console,
+                    endpoints=endpoints,
+                    workers=args.workers,
+                    target=args.target,
+                    limit=args.limit,
+                    follow=args.follow,
+                    poll_interval=args.poll_interval,
+                    concurrency=args.concurrency,
+                    delay_min=args.delay_min,
+                    delay_max=args.delay_max,
+                    retry_skipped=args.retry_skipped,
+                    reconcile=args.reconcile,
+                    base_port=args.base_port,
+                    keep_gateway=args.keep_gateway,
+                    channel=args.channel,
+                    headed=args.headed,
+                )
+
+        if proxy and not is_fleet_child:
+            _report_proxy_egress(proxy, console)
         with BrowserCollector(
-            cfg, console=console, browser_channel=args.channel, profile_name=args.profile_name
+            cfg,
+            console=console,
+            browser_channel=args.channel,
+            profile_name=args.profile_name,
+            proxy=proxy or None,
+            worker_label=args.worker_label,
+            headless=bool(args.headless and not args.headed),
         ) as collector:
-            collector.run_details_backfill(
+            return collector.run_details_backfill(
                 target=args.target,
                 limit=args.limit,
                 follow=args.follow,
@@ -314,8 +591,9 @@ def main(argv: list[str] | None = None) -> int:
                 concurrency=args.concurrency,
                 delay_min=args.delay_min,
                 delay_max=args.delay_max,
+                retry_skipped=args.retry_skipped,
+                reconcile=args.reconcile,
             )
-        return 0
 
     if args.command == "clean":
         pipeline = CleaningPipeline(cfg)

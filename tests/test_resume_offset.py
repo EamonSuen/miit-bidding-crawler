@@ -101,3 +101,55 @@ def test_summary_stats_tracks_latest_page_size_progress(tmp_path: Path) -> None:
         assert stats[0]["current_page_size"] == 1000
         assert stats[0]["current_total_pages"] == 120
         assert stats[0]["covered_items"] == 28000
+
+
+def test_progress_stops_at_first_gap_instead_of_isolated_island(tmp_path: Path) -> None:
+    """连续覆盖 [0, 28000) 后存在测试留下的孤岛页时，断点应停在 28000 而非跳过缺口。"""
+    with StateDB(tmp_path / "s.db") as db:
+        for page in range(1, 29):
+            _record(db, page, 1000, 1000)
+        # 制造两个孤岛偏移：[29500, 29550) 和 [59200, 59400)
+        _record(db, 591, 50, 50)
+        _record(db, 297, 200, 200)
+
+        progress = db.get_list_progress("award", "candidate_publicity")
+        assert progress is not None
+        assert (progress.last_page, progress.page_size, progress.covered) == (28, 1000, 28000)
+
+
+def test_progress_stops_before_missing_middle_pages(tmp_path: Path) -> None:
+    """仅采了第 1、7、8 页时，连续覆盖前沿应停在第 1 页，续采从第 2 页补齐缺失页。"""
+    with StateDB(tmp_path / "s.db") as db:
+        _record(db, 1, 15, 15)
+        _record(db, 7, 15, 15)
+        _record(db, 8, 15, 15)
+
+        progress = db.get_list_progress("award", "candidate_publicity")
+        assert progress is not None
+        assert (progress.last_page, progress.page_size, progress.covered) == (1, 15, 15)
+
+
+def test_large_page_numbers_do_not_clobber_smaller_page_size_coverage(tmp_path: Path) -> None:
+    """1000 条/页翻到第 37~41 页或第 89~110 页时，不得覆盖历史 300/100 条/页记录导致断点回退。"""
+    with StateDB(tmp_path / "s.db") as db:
+        for p in range(1, 591):
+            _record(db, p, 15, 15)
+        for p in range(89, 111):
+            _record(db, p, 100, 100)
+        for p in range(37, 50):
+            _record(db, p, 300, 300)
+        _record(db, 1, 1000, 1000)
+        for p in range(15, 42):
+            _record(db, p, 1000, 1000)
+
+        p1 = db.get_list_progress("award", "candidate_publicity")
+        assert p1 is not None
+        assert (p1.last_page, p1.page_size, p1.covered) == (41, 1000, 41000)
+
+        # 继续翻到第 115 页（与 100 条/页的 89~110 页同页号）也不能倒退
+        for p in range(42, 116):
+            _record(db, p, 1000, 1000)
+
+        p2 = db.get_list_progress("award", "candidate_publicity")
+        assert p2 is not None
+        assert (p2.last_page, p2.page_size, p2.covered) == (115, 1000, 115000)
