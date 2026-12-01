@@ -26,13 +26,13 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 ---
 
-## 二、推荐运行流程（单窗口两步解耦：最省时间、最稳定）
+## 二、推荐运行流程（两步解耦：最省时间、最稳定）
 
-由于列表翻页需要手动滑块（约 6～10 秒/页），而详情页实测**不触发滑块**，最推荐拆成两步单窗口顺序执行：
+由于列表翻页需要手动滑块（已优化为事件驱动，**每页仅需约 2.5～4 秒**，松手即翻下一页），而详情接口（`bidPublicityInfo` / `bidBulletinInfo`）实测**不触发滑块**且可直接返回 100% 完整正文，最推荐拆成两步运行——既可以**先后顺序跑（最稳）**，也可以开两个终端**同时边划列表边拉全文（`--follow` 流水线）**：
 
 ### 第 1 步：单窗口快速翻列表（`--list-only`，不干等详情）
 
-只开 **1 个** Chrome 窗口，您只负责划滑块，脚本每页 1 秒入库 15 条 UUID 后立刻翻下一页。按 `Ctrl+C` 可随时中断，SQLite 会自动记住断点页码，下次自动续采：
+只开 **1 个** Chrome 窗口，您只负责划滑块，脚本在列表 JSON 落地瞬间自动翻下一页。按 `Ctrl+C` 可随时中断，SQLite 会自动记住断点页码，下次自动续采：
 
 ```bash
 # 1) 优先采集【中标候选人公示】列表（自动从断点页继续；--max-pages 0 表示不限页数，也可改成 50 / 100 分批采）
@@ -55,9 +55,9 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 >   --start-date 2026-01-01 --end-date 2026-12-31 --max-pages 0
 > ```
 
-### 第 2 步：关闭列表窗口后，后台无人值守补采全部全文（`details`）
+### 第 2 步：无人值守补采全部全文（`details`）
 
-等第 1 步划完并退出后，运行 `details` 单独拉取所有已收集 UUID 的完整公告正文（以 1.2～2.5 秒/条的温和间隔自动拉取，**无需人工操作**；`--limit 0` 表示补齐当前全部待采记录）：
+**方式 A（最稳，零并发）**：等第 1 步划完并退出后，单独运行 `details` 拉齐所有已收集 UUID 的完整公告正文（温和间隔 1～2 秒/条，无需人工操作；`--limit 0` 表示补齐全部待采记录）：
 
 ```bash
 # 优先补齐全部【中标信息】详情全文
@@ -68,6 +68,16 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 # 或一次性补齐全部中标 + 招标待采详情
 .venv/bin/miit-crawler details --target all --limit 0
+```
+
+**方式 B（流水线并行：边划列表边拉全文）**：由于只有第 1 步触发滑块验证、第 2 步使用独立 Chrome 配置目录（`details-worker`）且仅发温和 `GET` 详情请求，可在两个终端里**同时运行**：
+
+```bash
+# 终端 1：专心划滑块收集 UUID 清单
+.venv/bin/miit-crawler assist --target candidate_publicity --list-only --max-pages 0
+
+# 终端 2：持续监听 SQLite 新入库 UUID，边翻页边自动拉取全文（队列空时每 5 秒轮询，Ctrl+C 随时停）
+.venv/bin/miit-crawler details --target all --limit 0 --follow
 ```
 
 ### 第 3 步：一键结构化清洗并导出多格式数据集（`clean`）
@@ -140,6 +150,8 @@ bash scripts/04_clean_and_export.sh    # 清洗并导出结构化数据
 | `--start-date` / `--end-date` | 按发布日期过滤，格式 `YYYY-MM-DD` |
 | `--all-validity` | 显式勾选“全部”有效期并点击查询（默认关闭，避免站点已返回全量时多弹一次验证码） |
 | `--limit N` | `details` 专用：本次最多补采条数；设为 `0` 表示补齐全部待采记录 |
+| `--follow` | `details` 专用：持续监听 SQLite 新入库 UUID，适合与第一步 `--list-only` 同时并行运行 |
+| `--poll-interval S` | `details --follow` 轮询间隔秒数（默认 `5.0`） |
 
 ---
 
@@ -177,11 +189,14 @@ bash scripts/04_clean_and_export.sh    # 清洗并导出结构化数据
 
 ## 六、实测避坑与常见问题（FAQ）
 
-1. **为什么不要同时开多个窗口并行采集？**
-   - 实测同一 IP 同时运行 2～3 个 Chrome 窗口并发拉取接口与请求滑块验证码时，工信部服务端会出现验证状态冲突，导致窗口无法通过滑块校验。请始终使用**单窗口**配合「`assist --list-only` → `details`」两步解耦模式。
-2. **页面弹出 `StreamConstraintsException: String length (...) exceeds the maximum length (5000000)` 怎么办？**
+1. **为什么不要同时开多个“翻页/滑块”窗口并行采集？**
+   - 实测同一 IP 同时运行 2～3 个都会触发 `slideCaptcha` 的列表窗口时，服务端会出现验证状态冲突导致无法过滑块。如果希望并发提速，请使用「**1 个前台 `--list-only` 窗口 + 1 个后台 `details --follow` 进程**」的流水线方式（仅 1 个窗口触碰滑块，且两者共用 WAL 模式 SQLite + 独立 Chrome 目录）。
+2. **为什么第二步 `details` 不需要点进页面，且为什么不能跳过第一步？**
+   - 点进详情页本质上是前端带着 `uuid` 请求 `bidPublicityInfo` / `bidBulletinInfo` JSON 接口获取全文 HTML；因此拿齐 `uuid` 后可直接同源 `fetch` 拉全文，且顺带避开底部关联接口的 5MB 后端报错。
+   - 但每条公告的 `uuid` 是 32 位十六进制随机字符串（非自增数字），无法推算或遍历，必须通过第一步翻列表页获取。
+3. **页面弹出 `StreamConstraintsException: String length (...) exceeds the maximum length (5000000)` 怎么办？**
    - 这是目标网站自身 Java/Jackson 后端的 5MB 字符串限制 Bug（个别公告正文内嵌超过 5MB 的 base64 图片所致）。在 `details` 模式下脚本会自动识别并跳过该条异常记录继续后续抓取；若浏览器前台因此卡住验证弹窗，按 `Ctrl+C` 终止并重新运行命令即可从断点继续。
-3. **如何运行单元测试验证代码完整性？**
+4. **如何运行单元测试验证代码完整性？**
    ```bash
    .venv/bin/pytest -v
    ```

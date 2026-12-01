@@ -124,6 +124,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_details.add_argument("--channel", default="chrome", help="浏览器通道（默认 chrome）")
     p_details.add_argument("--profile-name", default="details-worker", help="独立浏览器配置目录名")
+    p_details.add_argument(
+        "--follow",
+        action="store_true",
+        help="持续监听模式：队列空时不退出，定期轮询 SQLite 新入库 UUID，适合与第一步 --list-only 同时运行",
+    )
+    p_details.add_argument(
+        "--poll-interval",
+        type=float,
+        default=5.0,
+        help="--follow 模式下的轮询间隔秒数（默认 5.0）",
+    )
 
     # 4. clean: 结构化清洗导出
     p_clean = subparsers.add_parser(
@@ -243,7 +254,12 @@ def main(argv: list[str] | None = None) -> int:
         with BrowserCollector(
             cfg, console=console, browser_channel=args.channel, profile_name=args.profile_name
         ) as collector:
-            collector.run_details_backfill(target=args.target, limit=args.limit)
+            collector.run_details_backfill(
+                target=args.target,
+                limit=args.limit,
+                follow=args.follow,
+                poll_interval=args.poll_interval,
+            )
         return 0
 
     if args.command == "clean":
