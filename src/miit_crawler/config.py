@@ -30,11 +30,13 @@ class SubtypeSpec:
 
 @dataclass(frozen=True)
 class RateLimitConfig:
-    detail_delay_min: float = 1.2
-    detail_delay_max: float = 2.5
-    page_delay_min: float = 1.5
-    page_delay_max: float = 3.0
-    captcha_poll_interval: float = 1.0
+    detail_delay_min: float = 1.0
+    detail_delay_max: float = 2.0
+    page_delay_min: float = 1.0
+    page_delay_max: float = 2.0
+    list_only_page_delay_min: float = 0.25
+    list_only_page_delay_max: float = 0.45
+    captcha_poll_interval: float = 0.2
     captcha_wait_timeout: int = 3600
 
 
@@ -183,11 +185,13 @@ def load_config(root_dir: Path | None = None, config_path: Path | None = None) -
     ep = raw.get("endpoints", {})
     rl_raw = raw.get("rate_limit", {})
     rl = RateLimitConfig(
-        detail_delay_min=float(rl_raw.get("detail_delay_min", 1.2)),
-        detail_delay_max=float(rl_raw.get("detail_delay_max", 2.5)),
-        page_delay_min=float(rl_raw.get("page_delay_min", 1.5)),
-        page_delay_max=float(rl_raw.get("page_delay_max", 3.0)),
-        captcha_poll_interval=float(rl_raw.get("captcha_poll_interval", 1.0)),
+        detail_delay_min=float(rl_raw.get("detail_delay_min", 1.0)),
+        detail_delay_max=float(rl_raw.get("detail_delay_max", 2.0)),
+        page_delay_min=float(rl_raw.get("page_delay_min", 1.0)),
+        page_delay_max=float(rl_raw.get("page_delay_max", 2.0)),
+        list_only_page_delay_min=float(rl_raw.get("list_only_page_delay_min", 0.25)),
+        list_only_page_delay_max=float(rl_raw.get("list_only_page_delay_max", 0.45)),
+        captcha_poll_interval=float(rl_raw.get("captcha_poll_interval", 0.2)),
         captcha_wait_timeout=int(rl_raw.get("captcha_wait_timeout", 3600)),
     )
     export_raw = raw.get("export", {})

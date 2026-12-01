@@ -639,9 +639,8 @@ class BrowserCollector:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if self.session_stats["list_pages"] > prev_list_pages:
-                time.sleep(0.5)
                 return
-            time.sleep(0.3)
+            time.sleep(0.1)
 
     def _collect_subtype(
         self,
@@ -737,8 +736,8 @@ class BrowserCollector:
             if not (self.last_list_event and self.last_list_event.list_items):
                 self._wait_for_list_loaded(page, self.session_stats["list_pages"] - 1, timeout_s=6.0)
 
-            time.sleep(1.0)
             if fetch_details:
+                time.sleep(0.6)
                 self._collect_current_page_details(page, spec)
 
             pages_processed += 1
@@ -756,7 +755,7 @@ class BrowserCollector:
                 break
 
             prev_pages = self.session_stats["list_pages"]
-            if not self._click_next_page(page, current_page + 1, spec.label):
+            if not self._click_next_page(page, current_page + 1, spec.label, prev_pages=prev_pages):
                 self.console.print(
                     f"[green][{self.profile_name}] {spec.label} 已到达最后一页，本子栏目采集结束。[/green]"
                 )
@@ -764,10 +763,16 @@ class BrowserCollector:
             self._wait_for_list_loaded(page, prev_pages)
 
             current_page += 1
-            self._polite_sleep(
-                self.config.rate_limit.page_delay_min,
-                self.config.rate_limit.page_delay_max,
-            )
+            if fetch_details:
+                self._polite_sleep(
+                    self.config.rate_limit.page_delay_min,
+                    self.config.rate_limit.page_delay_max,
+                )
+            else:
+                self._polite_sleep(
+                    self.config.rate_limit.list_only_page_delay_min,
+                    self.config.rate_limit.list_only_page_delay_max,
+                )
 
     def _apply_filters(
         self,
@@ -822,15 +827,26 @@ class BrowserCollector:
         except Exception as exc:
             self.console.print(f"[yellow]自动跳页失败 ({exc})，请直接在浏览器翻到目标页。[/yellow]")
 
-    def _click_next_page(self, page: Any, next_page_num: int, label: str) -> bool:
+    def _click_next_page(
+        self, page: Any, next_page_num: int, label: str, *, prev_pages: int | None = None
+    ) -> bool:
         next_btn = page.locator("button.btn-next").first
         try:
             if not next_btn.is_visible(timeout=3_000):
                 return False
             if next_btn.is_disabled():
                 return False
+            base_pages = prev_pages if prev_pages is not None else self.session_stats["list_pages"]
             next_btn.click()
-            time.sleep(1.0)
+            # 事件驱动等待：滑块弹窗或新页列表一出现即立刻继续，消除无谓 1 秒硬等待
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if (
+                    self.captcha_guard.is_captcha_visible(page)
+                    or self.session_stats["list_pages"] > base_pages
+                ):
+                    break
+                time.sleep(0.1)
             if self.captcha_guard.wait_for_human(page, f"{label} 翻至第 {next_page_num} 页"):
                 self.session_stats["captchas_waited"] += 1
             return True

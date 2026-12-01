@@ -32,7 +32,7 @@ class CaptchaGuard:
         try:
             # 仅做只读可见性检测，不点击、不拖动、不修改任何验证码 DOM
             locator = page.locator(f"text={CAPTCHA_MODAL_TEXT}").first
-            return locator.is_visible(timeout=200)
+            return locator.is_visible(timeout=120)
         except Exception:
             return False
 
@@ -43,7 +43,7 @@ class CaptchaGuard:
         """
         # 给前端留极短暂渲染窗口，确认刚触发的 slideCaptcha 是否已弹出模态框
         if self.captcha_triggered_flag and not self.is_captcha_visible(page):
-            time.sleep(0.6)
+            time.sleep(0.25)
 
         if not self.is_captcha_visible(page):
             self.captcha_triggered_flag = False
@@ -69,8 +69,8 @@ class CaptchaGuard:
         while time.monotonic() < deadline:
             if not self.is_captcha_visible(page):
                 self.captcha_triggered_flag = False
-                # 等待列表接口响应落地
-                time.sleep(1.0)
+                # 极短缓冲，随后由事件驱动的 _wait_for_list_loaded 精确等待接口落地
+                time.sleep(0.15)
                 self.console.print("[green]✓ 检测到验证弹窗已关闭，继续执行。[/green]")
                 return True
             time.sleep(self.rate_limit.captcha_poll_interval)

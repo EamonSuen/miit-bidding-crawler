@@ -74,11 +74,13 @@ endpoints:
 
 # 合规采集节奏（单位：秒）
 rate_limit:
-  detail_delay_min: 1.2
-  detail_delay_max: 2.5
-  page_delay_min: 1.5
-  page_delay_max: 3.0
-  captcha_poll_interval: 1.0
+  detail_delay_min: 1.0
+  detail_delay_max: 2.0
+  page_delay_min: 1.0
+  page_delay_max: 2.0
+  list_only_page_delay_min: 0.25
+  list_only_page_delay_max: 0.45
+  captcha_poll_interval: 0.2
   captcha_wait_timeout: 3600
 
 # 导出文件作者元数据
