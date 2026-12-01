@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from miit_crawler.cleaning.pipeline import CleaningPipeline
-from miit_crawler.config import load_config
-from miit_crawler.models import RawDetailRecord, RawListItem
-from miit_crawler.storage import RawStore, StateDB
+from miit_tenders.cleaning.pipeline import CleaningPipeline
+from miit_tenders.config import load_config
+from miit_tenders.models import RawDetailRecord, RawListItem
+from miit_tenders.storage import RawStore, StateDB
 from tests.test_award_extractor import SAMPLE_PARAGRAPH_HTML
 from tests.test_bid_extractor import SAMPLE_BID_HTML
 

@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from miit_crawler.models import (
+from miit_tenders.models import (
     AttachmentRecord,
     AwardCandidateRecord,
     RawDetailRecord,

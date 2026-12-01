@@ -1,6 +1,6 @@
 """基于 yescallop/areacodes (GB/T 2260) 的高精度行政区划解析单元测试。"""
 
-from miit_crawler.cleaning.region_resolver import get_default_region_resolver
+from miit_tenders.cleaning.region_resolver import get_default_region_resolver
 
 
 def test_province_city_county_precision() -> None:

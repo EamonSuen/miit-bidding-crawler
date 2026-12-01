@@ -1,9 +1,10 @@
-"""Playwright 有头浏览器采集器：支持 watch / assist / details 三种合规采集模式。"""
+"""Playwright 有头浏览器采集器：支持 watch / assist / details 三种采集模式。"""
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import time
 from pathlib import Path
@@ -23,17 +24,21 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from miit_crawler.config import AppConfig, SubtypeSpec
-from miit_crawler.models import RawDetailRecord, utc_now_iso
-from miit_crawler.storage import RawStore, StateDB
-from miit_crawler.storage.state_db import compute_filter_hash
+from miit_tenders.config import AppConfig, SubtypeSpec
+from miit_tenders.models import RawDetailRecord, utc_now_iso
+from miit_tenders.storage import RawStore, StateDB
+from miit_tenders.storage.state_db import compute_filter_hash
 
 from .captcha_guard import CaptchaGuard
-from .list_limit import (
-    DEFAULT_SITE_LIMIT,
-    LIST_LIMIT_URL_PATTERNS,
-    MAX_LIST_LIMIT,
-    rewrite_limit_body,
+from .pagination import (
+    DEFAULT_PAGE_SIZE,
+    LIST_ENDPOINT_PATTERNS,
+    MAX_PAGE_SIZE,
+    apply_page_size,
+    dom_ready_timeout_ms,
+    list_load_timeout,
+    list_only_page_delay,
+    transition_wait_timeout,
 )
 from .response_router import ParsedResponse, ResponseRouter, _normalize_short_date
 
@@ -41,12 +46,12 @@ logger = logging.getLogger(__name__)
 
 
 class BrowserCollector:
-    """工信部通信招标投标平台人机协同采集器。
+    """工信部通信工程招投标平台有头浏览器采集器。
 
-    所有涉及人机验证码的环节均由用户在可见浏览器中手动完成，本采集器仅负责：
+    滑块验证环节均在可见浏览器中手动完成，采集器负责：
     1. 被动监听同源 JSON 响应并无损落盘；
-    2. 在用户完成列表页验证后，礼貌地自动采集当前页详情与关联公告；
-    3. 记录 SQLite 断点状态，支持随时 Ctrl+C 中断与下次续采。
+    2. 列表翻页、全文同步拉取与页面异常自动恢复；
+    3. 记录 SQLite 断点状态，支持随时 Ctrl+C 中断与续采。
     """
 
     def __init__(
@@ -58,7 +63,7 @@ class BrowserCollector:
         profile_name: str = "default",
         window_position: tuple[int, int] | None = None,
         window_size: tuple[int, int] = (960, 820),
-        list_limit: int = 0,
+        page_size: int = 0,
     ) -> None:
         self.config = config
         self.config.ensure_dirs()
@@ -67,13 +72,13 @@ class BrowserCollector:
         self.profile_name = profile_name.strip() or "default"
         self.window_position = window_position
         self.window_size = window_size
-        # 改写列表请求单页条数；0 表示保持站点前端固定的 15 条
-        if list_limit > MAX_LIST_LIMIT:
+        # 列表单页条数；0 表示保持站点默认 15 条
+        if page_size > MAX_PAGE_SIZE:
             self.console.print(
-                f"[yellow]--list-limit 最大 {MAX_LIST_LIMIT}，已按上限处理。[/yellow]"
+                f"[yellow]单页条数已限制为上限 {MAX_PAGE_SIZE} 条。[/yellow]"
             )
-        self.list_limit = max(0, min(list_limit, MAX_LIST_LIMIT))
-        self._list_limit_checked = False
+        self.page_size = max(0, min(page_size, MAX_PAGE_SIZE))
+        self._page_size_synced = False
         self.raw_store = RawStore(config.raw_dir)
         self.state_db = StateDB(config.state_db_path)
         self.router = ResponseRouter(config)
@@ -100,7 +105,7 @@ class BrowserCollector:
             "details_saved": 0,
             "related_saved": 0,
             "captchas_waited": 0,
-            "list_limit_effective": 0,
+            "effective_page_size": 0,
         }
 
     def close(self) -> None:
@@ -142,63 +147,60 @@ class BrowserCollector:
                 )
             except Exception as exc:
                 self.console.print(
-                    f"[yellow]无法使用通道 '{self.browser_channel}' ({exc})，回退到内置 Chromium。[/yellow]"
+                    f"[yellow]未能启动 {self.browser_channel} 浏览器（{exc}），已改用内置 Chromium。[/yellow]"
                 )
         return playwright.chromium.launch_persistent_context(**launch_kwargs)
 
     # ------------------------------------------------------------------
-    # 列表单页条数改写（不涉及验证码）
+    # 列表单页条数设置
     # ------------------------------------------------------------------
-    def _install_list_limit_route(self, context: Any) -> None:
-        """在上下文级别改写列表请求的 limit，使同样的数据量需要更少的分页请求。"""
-        if self.list_limit <= 0:
+    def _setup_page_size_route(self, context: Any) -> None:
+        """在上下文级别设置列表请求的单页条数参数。"""
+        if self.page_size <= 0:
             return
-        for pattern in LIST_LIMIT_URL_PATTERNS:
-            context.route(pattern, self._on_list_route)
+        for pattern in LIST_ENDPOINT_PATTERNS:
+            context.route(pattern, self._handle_list_route)
         self.console.print(
-            f"[cyan]单页条数改写已启用：列表请求 limit -> {self.list_limit}"
-            f"（站点默认 {DEFAULT_SITE_LIMIT}）。首屏响应后按服务端实际返回的条数继续。[/cyan]"
+            f"[cyan]已设置每页 {self.page_size} 条（默认 {DEFAULT_PAGE_SIZE} 条），"
+            "首屏加载后将以服务端实际返回为准。[/cyan]"
         )
 
-    def _on_list_route(self, route: Any) -> None:
-        rewritten = None
+    def _handle_list_route(self, route: Any) -> None:
+        updated_body = None
         headers = None
         try:
             request = route.request
-            rewritten = rewrite_limit_body(request.post_data, self.list_limit)
-            if rewritten is not None:
+            updated_body = apply_page_size(request.post_data, self.page_size)
+            if updated_body is not None:
                 # 请求体长度变化时避免沿用旧的 content-length
                 headers = {
                     k: v for k, v in request.headers.items() if k.lower() != "content-length"
                 }
         except Exception:
-            rewritten = None
-        if rewritten is None:
+            updated_body = None
+        if updated_body is None:
             route.continue_()
         else:
-            route.continue_(post_data=rewritten, headers=headers)
+            route.continue_(post_data=updated_body, headers=headers)
 
-    def _verify_list_limit(self, parsed: ParsedResponse) -> None:
-        """以服务端返回的 pageSize 为准：采纳则沿用，被限制则按服务端的值继续。"""
-        if self.list_limit <= 0 or self._list_limit_checked:
+    def _sync_server_page_size(self, parsed: ParsedResponse) -> None:
+        """以服务端返回的 pageSize 为准：采纳则沿用，受限时按服务端实际值继续。"""
+        if self.page_size <= 0 or self._page_size_synced:
             return
         if not parsed.page_size or parsed.page_size <= 0:
             return
-        self._list_limit_checked = True
-        requested = self.list_limit
+        self._page_size_synced = True
+        requested = self.page_size
         actual = parsed.page_size
-        self.session_stats["list_limit_effective"] = actual
+        self.session_stats["effective_page_size"] = actual
         if actual >= requested:
-            self.console.print(
-                f"[green]服务端已采纳单页 {actual} 条，"
-                "同样的数据量所需翻页（及滑块）次数相应减少。[/green]"
-            )
+            self.console.print(f"[green]已生效：当前每页 {actual} 条。[/green]")
             return
-        # 服务端给了更小的页大小：改按它的值继续，后续页号换算也以实际值为准
-        self.list_limit = actual
+        # 服务端返回了更小的页大小：同步为实际值，后续页码换算与超时随之自适应
+        self.page_size = actual
         self.console.print(
-            f"[yellow]服务端把单页条数限制为 {actual} 条（请求 {requested}），"
-            f"已按 {actual} 条/页继续。[/yellow]"
+            f"[yellow]服务端返回每页 {actual} 条（请求 {requested} 条），"
+            f"将按 {actual} 条/页继续。[/yellow]"
         )
 
     def _attach_response_listener(self, page: Any) -> None:
@@ -243,7 +245,7 @@ class BrowserCollector:
             if parsed.kind == "list" and "/gateway/list" not in page.url:
                 return
             if parsed.kind == "list":
-                self._verify_list_limit(parsed)
+                self._sync_server_page_size(parsed)
             self._handle_parsed_response(parsed, request_body=request_body)
 
         page.on("response", on_response)
@@ -313,7 +315,7 @@ class BrowserCollector:
             out_console.print(
                 f"[green]✓[/green] [bold cyan]第 {parsed.page_num or '?'} 页[/bold cyan] "
                 f"| [dim]{date_span}[/dim] "
-                f"| 本页 {len(parsed.list_items)} ([green]+{new_cnt}[/green]) "
+                f"| 本页 {len(parsed.list_items)} 条 ([green]+{new_cnt}[/green]) "
                 f"| 累计 {indexed_total:,} 条"
                 + (f" | {first_title}" if first_title else "")
             )
@@ -383,11 +385,11 @@ class BrowserCollector:
 
         self.console.print(
             Panel(
-                "已启动 [bold]被动监听采集模式 (watch)[/bold]。\n"
-                "1. 请在弹出的浏览器中自由点击「中标候选人公示/中标结果公示/中标业绩公示」或「招标公告」等栏目；\n"
-                "2. 遇到滑块验证时直接手动完成，翻页与点击详情都会被自动无损落盘至 data/raw/ 与 SQLite；\n"
-                "3. 随时在终端按 [bold]Ctrl+C[/bold] 或关闭浏览器即可安全退出并保留断点。",
-                title="MIIT 招投标平台被动监听采集",
+                "已进入 [bold]被动监听模式（watch）[/bold]。\n"
+                "1. 在浏览器中自由切换栏目、翻页或查看公告详情，响应数据会自动保存至 data/raw/ 与状态库；\n"
+                "2. 遇到滑块验证直接手动完成即可；\n"
+                "3. 按 [bold]Ctrl+C[/bold] 或关闭浏览器窗口即可安全退出并保留进度。",
+                title="被动监听模式",
                 border_style="blue",
             )
         )
@@ -403,7 +405,7 @@ class BrowserCollector:
                     self._sync_active_ui_context(page)
                     time.sleep(0.8)
             except KeyboardInterrupt:
-                self.console.print("\n[yellow]收到中断信号，正在安全收尾...[/yellow]")
+                self.console.print("\n[yellow]正在保存进度并退出...[/yellow]")
             finally:
                 try:
                     context.close()
@@ -437,23 +439,32 @@ class BrowserCollector:
         }
         self.current_filter_hash = compute_filter_hash(filters)
 
-        pages_label = "不限（采至末页）" if max_pages <= 0 else str(max_pages)
+        pages_label = "不限（采至末页）" if max_pages <= 0 else f"{max_pages} 页"
+        date_range = (
+            f"{start_date or '不限'} ～ {end_date or '不限'}"
+            if (start_date or end_date)
+            else "不限"
+        )
+        mode_label = "列表 + 详情" if fetch_details else "仅列表索引"
+        panel_title = (
+            f"列表索引采集 [{self.profile_name}]"
+            if not fetch_details
+            else f"公告采集 [{self.profile_name}]"
+        )
         self.console.print(
             Panel(
-                f"窗口标识：[bold]{self.profile_name}[/bold] | 采集目标：[bold]{target}[/bold] -> "
-                f"{', '.join(s.label for s in specs)}\n"
-                f"时间范围：{start_date or '不限'} ~ {end_date or '不限'} | "
-                f"每子栏目最多页数：{pages_label} | 自动采集本页详情：{'是' if fetch_details else '否'}\n"
-                f"单页请求条数：{self._list_limit_label()}\n"
-                "合规说明：每次切换栏目或翻页触发滑块验证码时，脚本都会自动暂停等待您手动完成。",
-                title=f"MIIT 招投标平台人机协同采集 [{self.profile_name}]",
+                f"采集目标：[bold]{'、'.join(s.label for s in specs)}[/bold]（{target}）\n"
+                f"采集模式：{mode_label} | 页数上限：{pages_label} | 日期范围：{date_range}\n"
+                f"每页条数：{self._page_size_label()}\n"
+                "[dim]提示：出现滑块验证时将自动暂停，完成后继续；按 Ctrl+C 可随时保存断点并退出。[/dim]",
+                title=panel_title,
                 border_style="green",
             )
         )
 
         with sync_playwright() as pw:
             context = self._launch_context(pw)
-            self._install_list_limit_route(context)
+            self._setup_page_size_route(context)
             page = context.pages[0] if context.pages else context.new_page()
             self._attach_response_listener(page)
 
@@ -473,11 +484,11 @@ class BrowserCollector:
                         all_validity=all_validity,
                     )
             except KeyboardInterrupt:
-                self.console.print("\n[yellow]收到中断信号，已保存当前断点，下次可继续采。[/yellow]")
+                self.console.print("\n[yellow]已暂停采集并保存当前断点，下次运行将自动续采。[/yellow]")
             except Exception as exc:
                 if "closed" in str(exc).lower() or page.is_closed():
                     self.console.print(
-                        f"\n[yellow][{self.profile_name}] 检测到浏览器窗口已关闭，已安全保存当前断点。[/yellow]"
+                        "\n[yellow]浏览器窗口已关闭，当前断点已保存（下次可自动续采）。[/yellow]"
                     )
                 else:
                     raise
@@ -499,15 +510,15 @@ class BrowserCollector:
         follow: bool = False,
         poll_interval: float = 5.0,
         concurrency: int = 1,
-        delay_min: float = 0.7,
-        delay_max: float = 1.1,
+        delay_min: float = 0.8,
+        delay_max: float = 1.2,
     ) -> None:
-        """对状态库中已有 UUID 但未抓详情的记录进行礼貌补采（默认严格串行避免触发网关并发限流）。"""
+        """对状态库中已有 UUID 但尚未拉取正文的记录进行全文补采（默认串行 0.8~1.2s）。"""
         from playwright.sync_api import sync_playwright
 
-        batch_size = max(1, min(int(concurrency), 4))
-        eff_delay_min = max(0.4, float(delay_min))
-        eff_delay_max = max(eff_delay_min, float(delay_max))
+        detail_batch_size = max(1, min(int(concurrency), 4))
+        delay_min_s = max(0.4, float(delay_min))
+        delay_max_s = max(delay_min_s, float(delay_max))
 
         specs = self.config.list_target_subtypes(target)
         target_pairs = [(s.category, s.key) for s in specs]
@@ -515,9 +526,9 @@ class BrowserCollector:
 
         def _fetch_batch(max_remaining: int | None) -> list[dict[str, Any]]:
             fetch_cap = (
-                max(batch_size * 4, 40)
+                max(detail_batch_size * 4, 40)
                 if max_remaining is None
-                else min(max_remaining + len(skipped_uuids), max(batch_size * 4, 40))
+                else min(max_remaining + len(skipped_uuids), max(detail_batch_size * 4, 40))
             )
             batch: list[dict[str, Any]] = []
             for spec in specs:
@@ -529,24 +540,24 @@ class BrowserCollector:
                         batch.append(row)
                         if max_remaining is not None and len(batch) >= max_remaining:
                             return batch
-                        if len(batch) >= max(batch_size * 4, 20):
+                        if len(batch) >= max(detail_batch_size * 4, 20):
                             return batch
             return batch
 
         initial_limit = limit if limit > 0 else None
         pending = _fetch_batch(initial_limit)
         if not pending and not follow:
-            self.console.print("[green]没有待补采的公告详情记录。[/green]")
+            self.console.print("[green]当前没有待补采的公告全文。[/green]")
             return
 
         mode_hint = (
-            f"持续监听 (--follow，轮询 {poll_interval:.0f}s)"
+            f"持续监听（每 {poll_interval:.0f}s 检查新记录）"
             if follow
             else "单次补采"
         )
         self.console.print(
-            f"[cyan]详情补采已启动：{mode_hint} | 并发 {batch_size} | 间隔 "
-            f"{eff_delay_min:.2f}~{eff_delay_max:.2f}s（按 Ctrl+C 随时安全退出）[/cyan]"
+            f"[cyan]全文补采已启动 | 模式：{mode_hint} | 并发：{detail_batch_size} | 间隔："
+            f"{delay_min_s:.2f}～{delay_max_s:.2f}s（按 Ctrl+C 可随时安全退出）[/cyan]"
         )
 
         with sync_playwright() as pw:
@@ -575,7 +586,7 @@ class BrowserCollector:
                 MofNCompleteColumn(),
                 TextColumn("[green]{task.fields[rate]}"),
                 TimeElapsedColumn(),
-                TextColumn("剩余"),
+                TextColumn("预计"),
                 TimeRemainingColumn(),
                 console=self.console,
                 refresh_per_second=4,
@@ -584,7 +595,7 @@ class BrowserCollector:
             try:
                 with progress:
                     task_id = progress.add_task(
-                        "全文补采",
+                        "拉取全文",
                         total=max(init_total, 1),
                         completed=done_now,
                         rate="0 条/分",
@@ -599,7 +610,7 @@ class BrowserCollector:
                             eff_total = max(done_now + pending_now - len(skipped_uuids), done_now, 1)
                             progress.update(
                                 task_id,
-                                description="等待新页" if follow else "全部完成",
+                                description="等待新记录" if follow else "全部完成",
                                 total=eff_total,
                                 completed=done_now,
                             )
@@ -608,11 +619,11 @@ class BrowserCollector:
                             time.sleep(poll_interval)
                             continue
 
-                        progress.update(task_id, description="全文补采")
-                        for offset in range(0, len(pending), batch_size):
+                        progress.update(task_id, description="拉取全文")
+                        for offset in range(0, len(pending), detail_batch_size):
                             if page.is_closed() or stop_requested:
                                 break
-                            chunk = pending[offset : offset + batch_size]
+                            chunk = pending[offset : offset + detail_batch_size]
                             if limit > 0:
                                 chunk = chunk[: max(0, limit - fetched_count)]
                                 if not chunk:
@@ -627,7 +638,7 @@ class BrowserCollector:
                                 endpoint = self._resolve_detail_endpoint(subtype)
                                 if not endpoint:
                                     progress.console.print(
-                                        f"[yellow]跳过 {subtype}（尚未学习到该子栏目的详情接口）。[/yellow]"
+                                        f"[yellow]跳过 {subtype}：尚未获取该栏目的详情接口地址。[/yellow]"
                                     )
                                     skipped_uuids.add(uuid)
                                     continue
@@ -680,7 +691,7 @@ class BrowserCollector:
 
                                 if res.get("error"):
                                     progress.console.print(
-                                        f"[red]请求异常 ({res['error']})，已立即停止补采以保护连接。[/red]"
+                                        f"[red]请求异常（{res['error']}），已自动停止补采。[/red]"
                                     )
                                     stop_requested = True
                                     break
@@ -691,14 +702,14 @@ class BrowserCollector:
                                         and "StreamConstraintsException" in (res.get("text") or "")
                                     ):
                                         progress.console.print(
-                                            f"[yellow]跳过超长公告 UUID={uuid}（服务端 5MB JSON 上限报错）。[/yellow]"
+                                            f"[yellow]已跳过超长公告（UUID: {uuid}，服务端单条响应超出 5MB 上限）。[/yellow]"
                                         )
                                         skipped_uuids.add(uuid)
                                         continue
                                     snippet = (res.get("text") or "").strip().replace("\n", " ")[:120]
                                     progress.console.print(
-                                        f"[red]接口返回 HTTP {res['status']} ({res.get('contentType', '')}) | "
-                                        f"摘要: {snippet or '<空>'} — 已立即停止补采以遵守站点限制。[/red]"
+                                        f"[red]接口异常（HTTP {res['status']}，{res.get('contentType', '')}）| "
+                                        f"返回摘要：{snippet or '<空>'}，已自动停止补采。[/red]"
                                     )
                                     stop_requested = True
                                     break
@@ -708,16 +719,16 @@ class BrowserCollector:
                                 except json.JSONDecodeError:
                                     snippet = (res.get("text") or "").strip().replace("\n", " ")[:120]
                                     progress.console.print(
-                                        f"[red]响应非 JSON（status=200, type={res.get('contentType', '')}, "
-                                        f"摘要={snippet or '<空响应>'}）——可能触发限流或会话未就绪，已立即停止。[/red]"
+                                        f"[red]返回内容非 JSON（HTTP 200，type={res.get('contentType', '')}，"
+                                        f"摘要：{snippet or '<空>'}），可能会话失效或触发限流，已自动停止。[/red]"
                                     )
                                     stop_requested = True
                                     break
 
                                 if not isinstance(payload, dict) or payload.get("code") != 0:
                                     progress.console.print(
-                                        f"[red]接口返回非成功状态（code={payload.get('code') if isinstance(payload, dict) else '?'}），"
-                                        "已立即停止补采。[/red]"
+                                        f"[red]接口返回异常状态码（code={payload.get('code') if isinstance(payload, dict) else '?'}），"
+                                        "已自动停止补采。[/red]"
                                     )
                                     stop_requested = True
                                     break
@@ -763,9 +774,9 @@ class BrowserCollector:
                             )
 
                             if not stop_requested:
-                                self._polite_sleep(eff_delay_min, eff_delay_max)
+                                self._sleep_interval(delay_min_s, delay_max_s)
             except KeyboardInterrupt:
-                self.console.print("\n[yellow]收到中断信号，已保存当前补采进度。[/yellow]")
+                self.console.print("\n[yellow]已暂停补采并保存进度，下次运行将自动继续。[/yellow]")
             finally:
                 self._quiet_detail_log = False
                 try:
@@ -773,8 +784,9 @@ class BrowserCollector:
                 except Exception:
                     pass
 
+        skip_note = f"（跳过异常记录 {len(skipped_uuids)} 条）" if skipped_uuids else ""
         self.console.print(
-            f"[green]本次补采完成：新增保存 {fetched_count} 条详情（跳过无效记录 {len(skipped_uuids)} 条）。[/green]"
+            f"[green]全文补采结束：本次新增保存 {fetched_count} 条公告{skip_note}。[/green]"
         )
 
     # ------------------------------------------------------------------
@@ -826,8 +838,10 @@ class BrowserCollector:
         if not clicked and "/gateway/list" not in page.url:
             page.goto(self.config.list_url, wait_until="domcontentloaded", timeout=60_000)
 
-        # 冷启动时等待最多 10 秒，直到验证码弹窗或列表数据出现，避免抢跑判空
-        ready_deadline = time.monotonic() + 10.0
+        # 冷启动时按当前页大小放宽首屏等待上限，直到验证码弹窗或列表数据出现
+        ready_deadline = time.monotonic() + max(
+            10.0, list_load_timeout(self._effective_page_size())
+        )
         while time.monotonic() < ready_deadline:
             if self.captcha_guard.is_captcha_visible(page) or self.captcha_guard.captcha_triggered_flag:
                 break
@@ -835,7 +849,7 @@ class BrowserCollector:
                 break
             time.sleep(0.35)
 
-        if self.captcha_guard.wait_for_human(page, f"[{self.profile_name}] 首次进入公告列表页"):
+        if self.captcha_guard.wait_for_human(page, "进入公告列表页"):
             self.session_stats["captchas_waited"] += 1
         time.sleep(1.0)
 
@@ -908,8 +922,15 @@ class BrowserCollector:
         except Exception:
             return False
 
-    def _wait_for_list_loaded(self, page: Any, prev_list_pages: int, timeout_s: float = 8.0) -> None:
-        deadline = time.monotonic() + timeout_s
+    def _wait_for_list_loaded(
+        self, page: Any, prev_list_pages: int, timeout_s: float | None = None
+    ) -> None:
+        wait_s = (
+            timeout_s
+            if timeout_s is not None
+            else list_load_timeout(self._effective_page_size())
+        )
+        deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
             if self.session_stats["list_pages"] > prev_list_pages:
                 return
@@ -931,10 +952,13 @@ class BrowserCollector:
             self._open_list_gateway(page, preferred_category=spec.category)
 
         # 1. 仅当当前未处于该主栏目时才点击左侧主栏目（忽略换行精准点击）
+        eff_size = self._effective_page_size()
+        switch_wait = max(6.0, transition_wait_timeout(eff_size))
+        dom_timeout = max(5_000, dom_ready_timeout_ms(eff_size))
         if not self._is_text_currently_visible(page, spec.label):
             prev_pages = self.session_stats["list_pages"]
             if self._click_sidebar_category(page, spec.category):
-                deadline = time.monotonic() + 6.0
+                deadline = time.monotonic() + switch_wait
                 while time.monotonic() < deadline:
                     if (
                         self.captcha_guard.is_captcha_visible(page)
@@ -943,7 +967,7 @@ class BrowserCollector:
                         break
                     time.sleep(0.25)
                 if self.captcha_guard.wait_for_human(
-                    page, f"[{self.profile_name}] 切换主栏目：{spec.sidebar_label}"
+                    page, f"切换主栏目（{spec.label}）"
                 ):
                     self.session_stats["captchas_waited"] += 1
                 self._wait_for_list_loaded(page, prev_pages)
@@ -952,9 +976,9 @@ class BrowserCollector:
         if not self._is_subtab_active(page, spec.label):
             prev_pages = self.session_stats["list_pages"]
             subtab = page.get_by_text(spec.label, exact=True).first
-            if subtab.is_visible(timeout=5_000):
+            if subtab.is_visible(timeout=dom_timeout):
                 subtab.click()
-                deadline = time.monotonic() + 6.0
+                deadline = time.monotonic() + switch_wait
                 while time.monotonic() < deadline:
                     if (
                         self.captcha_guard.is_captcha_visible(page)
@@ -963,7 +987,7 @@ class BrowserCollector:
                         break
                     time.sleep(0.25)
                 if self.captcha_guard.wait_for_human(
-                    page, f"[{self.profile_name}] 切换子标签：{spec.label}"
+                    page, f"切换栏目：{spec.label}"
                 ):
                     self.session_stats["captchas_waited"] += 1
                 self._wait_for_list_loaded(page, prev_pages)
@@ -989,16 +1013,25 @@ class BrowserCollector:
         except Exception:
             return False
 
+    def _resolve_total_pages(self) -> int:
+        """优先读取服务端返回的 totalPage；缺失时按 totalCount 与当前每页条数换算。"""
+        ev = self.last_list_event
+        if not ev:
+            return 0
+        if ev.total_pages and ev.total_pages > 0:
+            return ev.total_pages
+        if ev.total_count and ev.total_count > 0:
+            size = ev.page_size or self._effective_page_size()
+            if size > 0:
+                return math.ceil(ev.total_count / size)
+        return 0
+
     def _page_progress_fields(self, current_page: int) -> dict[str, str]:
         """按服务端最近一次返回的 totalPage 实时给出真实页码与剩余页数。
 
         SPA 翻页不会刷新页面，总页数只能来自列表接口响应，因此每页都要重新取。
         """
-        remote = (
-            self.last_list_event.total_pages
-            if (self.last_list_event and self.last_list_event.total_pages)
-            else 0
-        )
+        remote = self._resolve_total_pages()
         if remote:
             return {
                 "page_pos": f"第 {current_page}/{remote} 页",
@@ -1021,8 +1054,14 @@ class BrowserCollector:
     ) -> None:
         self.active_category = spec.category
         self.active_subtype = spec.key
+        if self.last_list_event is not None and (
+            self.last_list_event.category != spec.category
+            or self.last_list_event.subtype != spec.key
+        ):
+            self.last_list_event = None
         self.console.print(
-            f"\n[bold magenta]=== 开始采集：{spec.category} / {spec.label} ===[/bold magenta]"
+            f"\n[bold magenta]▶ 开始采集：{spec.label}[/bold magenta] "
+            f"[dim]({spec.category} / {spec.key})[/dim]"
         )
 
         # 先在进入本次会话切换前读取已有断点，避免把刚加载的第 1 页误判为“已完成并跳过”
@@ -1043,37 +1082,40 @@ class BrowserCollector:
         )
 
         # 4. 计算起始页（支持断点续采；页大小变化时按记录偏移换算，避免跳空）
-        limit_now = self.list_limit or DEFAULT_SITE_LIMIT
+        current_page_size = self._effective_page_size()
         # 显式指定起始页属于补采：刷新恢复时只重试当前页，不能被更高的历史断点带走
         explicit_backfill = start_page > 1
         effective_start = start_page
         if prior_progress and prior_progress.last_page >= 1:
-            effective_start = max(prior_progress.covered // limit_now + 1, 1)
-            if prior_progress.page_size != limit_now:
+            effective_start = max(prior_progress.covered // current_page_size + 1, 1)
+            if prior_progress.page_size != current_page_size:
                 self.console.print(
-                    f"[cyan][{self.profile_name}] 上次按 {prior_progress.page_size} 条/页采至第 "
-                    f"{prior_progress.last_page} 页（约 {prior_progress.covered} 条），本次 "
-                    f"{limit_now} 条/页，已换算为第 {effective_start} 页继续，避免页边界错位。[/cyan]"
+                    f"[cyan]续采换算：上次按 {prior_progress.page_size} 条/页采至第 "
+                    f"{prior_progress.last_page} 页（已覆盖约 {prior_progress.covered:,} 条），"
+                    f"本次 {current_page_size} 条/页，将从第 {effective_start} 页续采。[/cyan]"
                 )
             else:
                 self.console.print(
-                    f"[cyan][{self.profile_name}] 检测到断点记录（上次已采至第 "
-                    f"{prior_progress.last_page} 页），将跳至第 {effective_start} 页继续。[/cyan]"
+                    f"[cyan]检测到断点（上次已采至第 {prior_progress.last_page} 页），"
+                    f"将自动跳至第 {effective_start} 页续采。[/cyan]"
                 )
+
+        remote_pages = self._resolve_total_pages()
+        if remote_pages > 0 and effective_start > remote_pages:
+            self.console.print(
+                f"[green]✓ 「{spec.label}」历史断点已覆盖全部 {remote_pages} 页，跳过本栏目。[/green]"
+            )
+            return
 
         if effective_start > 1:
             self._jump_to_page(page, effective_start, spec.label)
+            remote_pages = self._resolve_total_pages() or remote_pages
 
         # 5. 逐页采集（max_pages <= 0 表示全量采至最后一页），支持手动刷新自愈恢复
         pages_processed = 0
         current_page = effective_start
         start_ts = time.monotonic()
 
-        remote_pages = (
-            self.last_list_event.total_pages
-            if (self.last_list_event and self.last_list_event.total_pages)
-            else 0
-        )
         init_total = max_pages if max_pages > 0 else max(remote_pages, current_page, 1)
         init_completed = 0 if max_pages > 0 else max(current_page - 1, 0)
 
@@ -1105,7 +1147,7 @@ class BrowserCollector:
                     remain="剩 ? 页",
                     rate="0.0 页/分",
                     date_pos=self._active_list_latest_date or "----",
-                    status="[cyan]就绪[/cyan]",
+                    status="[cyan]准备中[/cyan]",
                 )
 
                 def _set_status(msg: str) -> None:
@@ -1121,9 +1163,9 @@ class BrowserCollector:
                     )
                     resume_pg = max(target_pg, db_next) if resume else target_pg
                     progress.console.print(
-                        f"[yellow]↻ {reason}，正在自动恢复至「{spec.label}」第 {resume_pg} 页...[/yellow]"
+                        f"[yellow]↻ {reason}，正自动恢复至「{spec.label}」第 {resume_pg} 页...[/yellow]"
                     )
-                    _set_status("[yellow]刷新恢复中...[/yellow]")
+                    _set_status("[yellow]页面恢复中...[/yellow]")
                     time.sleep(1.2)
                     self._ensure_on_subtype(
                         page,
@@ -1143,7 +1185,7 @@ class BrowserCollector:
                     try:
                         # 检测是否因手动刷新离开了目标列表页
                         if not self._is_on_expected_subtype(page, spec):
-                            _recover("检测到页面刷新或离开当前栏目", current_page)
+                            _recover("页面已刷新或离开目标栏目", current_page)
                             current_page = (
                                 max(current_page, self._resume_page(spec.category, spec.key))
                                 if (resume and not explicit_backfill)
@@ -1152,30 +1194,31 @@ class BrowserCollector:
                             continue
 
                         if self.captcha_guard.wait_for_human(
-                            page, f"[{self.profile_name}] {spec.label} 第 {current_page} 页"
+                            page, f"{spec.label} · 第 {current_page} 页"
                         ):
                             self.session_stats["captchas_waited"] += 1
 
                         if not self._is_on_expected_subtype(page, spec):
-                            _recover("验证期间检测到页面刷新", current_page)
+                            _recover("验证期间页面发生刷新", current_page)
                             continue
 
-                        # 若列表尚未渲染出条目，最多再等 6 秒避免过早判空
+                        # 若列表尚未渲染出条目，按页大小动态等待列表响应落地，避免大页过早判空
                         if not (self.last_list_event and self.last_list_event.list_items):
                             self._wait_for_list_loaded(
-                                page, self.session_stats["list_pages"] - 1, timeout_s=6.0
+                                page, self.session_stats["list_pages"] - 1
                             )
 
                         if fetch_details:
-                            _set_status("[cyan]采本页详情...[/cyan]")
+                            _set_status("[cyan]采集本页详情...[/cyan]")
                             time.sleep(0.6)
                             self._collect_current_page_details(page, spec)
 
                         pages_processed += 1
                         elapsed_min = max((time.monotonic() - start_ts) / 60.0, 1e-6)
                         page_rate = pages_processed / elapsed_min
-                        if self.last_list_event and self.last_list_event.total_pages:
-                            remote_pages = self.last_list_event.total_pages
+                        resolved_total = self._resolve_total_pages()
+                        if resolved_total:
+                            remote_pages = resolved_total
 
                         if max_pages > 0:
                             bar_total = max_pages
@@ -1197,6 +1240,13 @@ class BrowserCollector:
                         if max_pages > 0 and pages_processed >= max_pages:
                             break
 
+                        # 大页模式下前端分页器仍按默认 15 条算总页数，不会禁用“下一页”；以服务端总页数为准及时收尾
+                        if remote_pages > 0 and current_page >= remote_pages:
+                            progress.console.print(
+                                f"[green]✓ 「{spec.label}」已到达末页（共 {remote_pages} 页），本栏目采集完成。[/green]"
+                            )
+                            break
+
                         if page.is_closed():
                             break
 
@@ -1211,11 +1261,11 @@ class BrowserCollector:
                         )
                         if next_state == "end":
                             progress.console.print(
-                                f"[green][{self.profile_name}] {spec.label} 已到达最后一页，本子栏目采集结束。[/green]"
+                                f"[green]✓ 「{spec.label}」已到达末页，本栏目采集完成。[/green]"
                             )
                             break
                         if next_state == "lost":
-                            _recover("翻页时检测到页面刷新或元素重载", current_page + 1)
+                            _recover("翻页时页面重载", current_page + 1)
                             continue
 
                         self._wait_for_list_loaded(page, prev_pages)
@@ -1227,22 +1277,24 @@ class BrowserCollector:
                         )
 
                         if fetch_details:
-                            self._polite_sleep(
+                            self._sleep_interval(
                                 self.config.rate_limit.page_delay_min,
                                 self.config.rate_limit.page_delay_max,
                             )
                         else:
-                            self._polite_sleep(
+                            delay_low, delay_high = list_only_page_delay(
+                                self._effective_page_size(),
                                 self.config.rate_limit.list_only_page_delay_min,
                                 self.config.rate_limit.list_only_page_delay_max,
                             )
+                            self._sleep_interval(delay_low, delay_high)
                     except KeyboardInterrupt:
                         raise
                     except Exception as exc:
                         if page.is_closed() or "closed" in str(exc).lower():
                             break
                         logger.warning("单页循环捕获瞬时异常，尝试自愈恢复：%s", exc)
-                        _recover("页面刷新导致上下文重建", current_page)
+                        _recover("页面上下文重载", current_page)
         finally:
             self.captcha_guard.status_callback = None
             self._active_progress = None
@@ -1283,19 +1335,20 @@ class BrowserCollector:
                 if query_btn.is_visible(timeout=1_500):
                     query_btn.click()
                     time.sleep(1.0)
-                    if self.captcha_guard.wait_for_human(page, f"{label} 条件查询"):
+                    if self.captcha_guard.wait_for_human(page, f"{label} · 条件筛选"):
                         self.session_stats["captchas_waited"] += 1
             except Exception:
                 pass
 
     def _jump_to_page(self, page: Any, target_page: int, label: str) -> None:
+        eff_size = self._effective_page_size()
         try:
             jump_input = page.locator(".el-pagination__editor input").first
-            if jump_input.is_visible(timeout=3_000):
+            if jump_input.is_visible(timeout=dom_ready_timeout_ms(eff_size)):
                 prev_pages = self.session_stats["list_pages"]
                 jump_input.fill(str(target_page))
                 jump_input.press("Enter")
-                deadline = time.monotonic() + 2.5
+                deadline = time.monotonic() + transition_wait_timeout(eff_size)
                 while time.monotonic() < deadline:
                     if (
                         self.captcha_guard.is_captcha_visible(page)
@@ -1303,14 +1356,16 @@ class BrowserCollector:
                     ):
                         break
                     time.sleep(0.1)
-                if self.captcha_guard.wait_for_human(page, f"{label} 跳转至第 {target_page} 页"):
+                if self.captcha_guard.wait_for_human(page, f"{label} · 跳转至第 {target_page} 页"):
                     self.session_stats["captchas_waited"] += 1
                 self._wait_for_list_loaded(page, prev_pages)
         except Exception as exc:
             out_console = (
                 self._active_progress.console if self._active_progress is not None else self.console
             )
-            out_console.print(f"[yellow]自动跳页失败 ({exc})，请直接在浏览器翻到目标页。[/yellow]")
+            out_console.print(
+                f"[yellow]自动跳转至第 {target_page} 页失败（{exc}），请在浏览器中手动翻至目标页。[/yellow]"
+            )
 
     def _click_next_page(
         self,
@@ -1322,21 +1377,22 @@ class BrowserCollector:
         remote_total_pages: int = 0,
     ) -> str:
         """点击下一页，返回 'clicked' / 'end'（确认到达真实末页） / 'lost'（刷新或页面脱离）。"""
+        # 自定义单页条数时，前端分页控件仍按默认 15 条推算总页数，必须先按服务端总页数截断
+        if remote_total_pages > 0 and next_page_num > remote_total_pages:
+            return "end"
+        eff_size = self._effective_page_size()
         next_btn = page.locator("button.btn-next").first
         try:
-            if not next_btn.is_visible(timeout=3_000):
+            if not next_btn.is_visible(timeout=dom_ready_timeout_ms(eff_size)):
                 return "lost"
             if next_btn.is_disabled():
-                # 仅当确实已到达远端总页数时才判定为末页；否则视为刷新清空状态触发自愈
-                if remote_total_pages > 0 and next_page_num > remote_total_pages:
-                    return "end"
                 if remote_total_pages == 0 and self.last_list_event and self.last_list_event.list_items:
                     return "end"
                 return "lost"
             base_pages = prev_pages if prev_pages is not None else self.session_stats["list_pages"]
             next_btn.click()
             # 事件驱动等待：滑块弹窗或新页列表一出现即立刻继续
-            deadline = time.monotonic() + 2.5
+            deadline = time.monotonic() + transition_wait_timeout(eff_size)
             while time.monotonic() < deadline:
                 if (
                     self.captcha_guard.is_captcha_visible(page)
@@ -1344,7 +1400,7 @@ class BrowserCollector:
                 ):
                     break
                 time.sleep(0.1)
-            if self.captcha_guard.wait_for_human(page, f"{label} 翻至第 {next_page_num} 页"):
+            if self.captcha_guard.wait_for_human(page, f"{label} · 翻至第 {next_page_num} 页"):
                 self.session_stats["captchas_waited"] += 1
             if "/gateway/list" not in page.url:
                 return "lost"
@@ -1365,7 +1421,7 @@ class BrowserCollector:
         row_count = (
             len(current_items)
             if current_items
-            else (self.list_limit or self.config.page_size)
+            else self._effective_page_size()
         )
         for idx in range(row_count):
             expected_item = current_items[idx] if idx < len(current_items) else None
@@ -1419,7 +1475,7 @@ class BrowserCollector:
                     except Exception:
                         pass
 
-            self._polite_sleep(
+            self._sleep_interval(
                 self.config.rate_limit.detail_delay_min,
                 self.config.rate_limit.detail_delay_max,
             )
@@ -1478,8 +1534,21 @@ class BrowserCollector:
         return None
 
     @staticmethod
-    def _polite_sleep(min_s: float, max_s: float) -> None:
+    def _sleep_interval(min_s: float, max_s: float) -> None:
         time.sleep(random.uniform(min_s, max_s))
+
+    def _effective_page_size(self) -> int:
+        stats = getattr(self, "session_stats", None) or {}
+        effective = stats.get("effective_page_size") or 0
+        if effective > 0:
+            return int(effective)
+        configured = getattr(self, "page_size", 0) or 0
+        if configured > 0:
+            return int(configured)
+        cfg = getattr(self, "config", None)
+        if cfg is not None and getattr(cfg, "page_size", 0) > 0:
+            return int(cfg.page_size)
+        return DEFAULT_PAGE_SIZE
 
     def _resume_page(self, category: str, subtype: str) -> int:
         """按已覆盖记录数换算成当前页大小下的下一页，避免改页大小后跳空。"""
@@ -1488,25 +1557,25 @@ class BrowserCollector:
         )
         if progress is None or progress.last_page < 1:
             return 1
-        limit_now = self.list_limit or DEFAULT_SITE_LIMIT
-        return max(progress.covered // limit_now + 1, 1)
+        current_page_size = self._effective_page_size()
+        return max(progress.covered // current_page_size + 1, 1)
 
-    def _list_limit_label(self) -> str:
-        effective = self.session_stats.get("list_limit_effective") or 0
+    def _page_size_label(self) -> str:
+        effective = self.session_stats.get("effective_page_size") or 0
         if effective:
-            return f"{effective} 条（服务端实际返回）"
-        if self.list_limit <= 0:
-            return f"站点默认 {DEFAULT_SITE_LIMIT} 条"
-        return f"改写为 {self.list_limit} 条（待首屏响应确认）"
+            return f"{effective} 条/页"
+        if self.page_size <= 0:
+            return f"{DEFAULT_PAGE_SIZE} 条/页（默认）"
+        return f"{self.page_size} 条/页（待首屏确认）"
 
     def _print_session_summary(self) -> None:
-        table = Table(title="本次采集会话汇总")
+        table = Table(title="本次采集汇总")
         table.add_column("指标", style="cyan")
-        table.add_column("数量", justify="right", style="green")
-        table.add_row("捕获列表页数", str(self.session_stats["list_pages"]))
-        table.add_row("单页请求条数", self._list_limit_label())
-        table.add_row("新增索引条数", str(self.session_stats["new_items"]))
-        table.add_row("保存详情条数", str(self.session_stats["details_saved"]))
-        table.add_row("关联公告条数", str(self.session_stats["related_saved"]))
-        table.add_row("人工验证次数", str(self.session_stats["captchas_waited"]))
+        table.add_column("数值", justify="right", style="green")
+        table.add_row("已采列表页数", str(self.session_stats["list_pages"]))
+        table.add_row("每页条数", self._page_size_label())
+        table.add_row("新增公告索引", str(self.session_stats["new_items"]))
+        table.add_row("已存公告全文", str(self.session_stats["details_saved"]))
+        table.add_row("已存关联公告", str(self.session_stats["related_saved"]))
+        table.add_row("滑块验证次数", str(self.session_stats["captchas_waited"]))
         self.console.print(table)

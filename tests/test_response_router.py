@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from miit_crawler.collector.response_router import ResponseRouter
-from miit_crawler.config import load_config
+from miit_tenders.collector.response_router import ResponseRouter
+from miit_tenders.config import load_config
 
 
 def _router() -> ResponseRouter:

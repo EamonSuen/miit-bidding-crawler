@@ -32,6 +32,8 @@ class SubtypeSpec:
 class RateLimitConfig:
     detail_delay_min: float = 1.0
     detail_delay_max: float = 2.0
+    details_delay_min: float = 0.8
+    details_delay_max: float = 1.2
     page_delay_min: float = 1.0
     page_delay_max: float = 2.0
     list_only_page_delay_min: float = 0.25
@@ -187,6 +189,8 @@ def load_config(root_dir: Path | None = None, config_path: Path | None = None) -
     rl = RateLimitConfig(
         detail_delay_min=float(rl_raw.get("detail_delay_min", 1.0)),
         detail_delay_max=float(rl_raw.get("detail_delay_max", 2.0)),
+        details_delay_min=float(rl_raw.get("details_delay_min", 0.8)),
+        details_delay_max=float(rl_raw.get("details_delay_max", 1.2)),
         page_delay_min=float(rl_raw.get("page_delay_min", 1.0)),
         page_delay_max=float(rl_raw.get("page_delay_max", 2.0)),
         list_only_page_delay_min=float(rl_raw.get("list_only_page_delay_min", 0.25)),

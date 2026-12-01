@@ -1,6 +1,6 @@
 """字段标准化（金额/日期/运营商/省份）单元测试。"""
 
-from miit_crawler.cleaning.normalizers import (
+from miit_tenders.cleaning.normalizers import (
     detect_operator_group,
     detect_province,
     normalize_date,

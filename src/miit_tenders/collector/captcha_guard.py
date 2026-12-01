@@ -1,4 +1,4 @@
-"""人工滑块验证守护模块：仅做被动检测与等待，绝不自动操作或绕过验证码。"""
+"""滑块验证守护模块：被动检测验证弹窗并暂停等待人工完成。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable
 from rich.console import Console
 from rich.panel import Panel
 
-from miit_crawler.config import RateLimitConfig
+from miit_tenders.config import RateLimitConfig
 
 if TYPE_CHECKING:
     from playwright.sync_api import Page
@@ -65,22 +65,21 @@ class CaptchaGuard:
 
         if not self._shown_full_banner:
             self._shown_full_banner = True
-            hint = f"当前环节：{context_label}\n" if context_label else ""
+            hint = f"当前步骤：{context_label}\n" if context_label else ""
             self.console.print(
                 Panel(
-                    f"{hint}检测到目标站点弹出「{CAPTCHA_MODAL_TEXT}」人机验证。\n"
-                    "脚本已自动暂停（本工具不包含任何验证码破解或绕过逻辑）。\n"
-                    "[bold yellow]请在弹出的 Chrome 浏览器窗口中手动拖动滑块完成验证[/bold yellow]，"
-                    "完成后脚本将自动继续（后续翻页将直接在进度条提示，不再重复刷屏）。",
-                    title="等待人工完成滑块验证",
+                    f"{hint}[bold yellow]请在浏览器窗口中拖动滑块完成验证[/bold yellow]，"
+                    "通过后将自动继续。\n"
+                    "[dim]后续翻页验证仅在进度条提示，不再重复弹窗。[/dim]",
+                    title="等待滑块验证",
                     border_style="yellow",
                 )
             )
         elif self.status_callback is not None:
-            self.status_callback("[bold yellow]⏳ 请手动划滑块...[/bold yellow]")
+            self.status_callback("[bold yellow]⏳ 请完成滑块验证...[/bold yellow]")
         else:
             label = f"（{context_label}）" if context_label else ""
-            self.console.print(f"[yellow]⏳ 请在 Chrome 中手动划滑块{label}...[/yellow]")
+            self.console.print(f"[yellow]⏳ 请在浏览器中完成滑块验证{label}...[/yellow]")
 
         deadline = time.monotonic() + self.rate_limit.captcha_wait_timeout
         while time.monotonic() < deadline:
@@ -103,12 +102,12 @@ class CaptchaGuard:
                 # 极短缓冲，随后由事件驱动的 _wait_for_list_loaded 精确等待接口落地
                 time.sleep(0.15)
                 if self.status_callback is not None:
-                    self.status_callback("[green]✓ 验证通过，拉取中[/green]")
+                    self.status_callback("[green]✓ 验证通过，加载中[/green]")
                 elif not self._shown_full_banner:
-                    self.console.print("[green]✓ 检测到验证弹窗已关闭，继续执行。[/green]")
+                    self.console.print("[green]✓ 验证通过，继续采集。[/green]")
                 return True
             time.sleep(self.rate_limit.captcha_poll_interval)
 
         raise TimeoutError(
-            f"等待人工完成滑块验证超时（超过 {self.rate_limit.captcha_wait_timeout} 秒）。"
+            f"等待滑块验证超时（已超过 {self.rate_limit.captcha_wait_timeout} 秒）。"
         )

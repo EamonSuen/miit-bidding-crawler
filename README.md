@@ -1,8 +1,8 @@
-# 工信部通信工程建设项目招标投标管理信息平台采集与清洗工具
+# miit-tenders
 
-面向 `https://txzbgl.miit.gov.cn/#/gateway/list` 的**人机协同采集 + 无损原始落盘 + 结构化清洗**项目。完整支持**中标信息**（中标候选人公示 / 中标结果公示 / 中标业绩公示）与**招标信息**（招标公告 / 资格预审公告 / 招标终止公告），输出包含**完整公告全文（`full_text`）**与精细拆解字段的结构化数据。
+面向工信部通信工程建设项目招标投标管理信息平台（`https://txzbgl.miit.gov.cn/#/gateway/list`）的公告采集与结构化清洗工具，支持全量**中标信息**（中标候选人公示 / 中标结果公示 / 中标业绩公示）与**招标信息**（招标公告 / 资格预审公告 / 招标终止公告），输出无损原始数据及含完整公告正文（`full_text`）的结构化数据集。
 
-> **合规与运行说明**：目标站点在进入栏目及列表翻页时会触发滑块拼图人机验证（`请拖动滑块完成拼图`）。本项目**不包含任何验证码识别、模拟拖动或绕过逻辑**，所有滑块验证均由用户在弹出的可见 Chrome 浏览器中手动完成。**实测站点不支持同 IP 多窗口并行验证，请始终使用单窗口运行**（推荐下方的「两步解耦工作流」，既无需干等详情，又零并发冲突）。唯一的请求层可选项是分页参数 `--list-limit`（见下文「减少翻页次数」），它只改变每页条数、不参与验证码处理，默认关闭。
+> 提示：列表翻页时的滑块验证需在弹出的浏览器窗口中手动完成，请保持单窗口翻页；随时按 `Ctrl+C` 可中断并自动保留断点。
 
 ---
 
@@ -11,8 +11,8 @@
 克隆仓库并进入项目目录：
 
 ```bash
-git clone https://github.com/EamonSuen/miit-bidding-crawler.git
-cd miit-bidding-crawler
+git clone https://github.com/EamonSuen/miit-tenders.git
+cd miit-tenders
 ```
 
 使用 `uv` 创建 Python 3.12 虚拟环境并安装依赖：
@@ -22,210 +22,207 @@ uv venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
-> 默认复用本机已安装的 Google Chrome（`--channel chrome`）。如需使用 Playwright 内置 Chromium，可运行 `.venv/bin/playwright install chromium` 并在命令中追加 `--channel chromium`。
+> 默认复用本机已安装的 Google Chrome（`--channel chrome`）。如需使用 Playwright 内置 Chromium，先运行 `.venv/bin/playwright install chromium`，并在命令中追加 `--channel chromium`。
 
 ---
 
-## 二、推荐运行流程（两步解耦：最省时间、最稳定）
+## 二、采集流程（双终端并行）
 
-由于列表翻页需要手动滑块（已优化为事件驱动，**每页仅需约 2.5～4 秒**，松手即翻下一页），而详情接口（`bidPublicityInfo` / `bidBulletinInfo`）实测**不触发滑块**且可直接返回 100% 完整正文，最推荐拆成两步运行——既可以**先后顺序跑（最稳）**，也可以开两个终端**同时边划列表边拉全文（`--follow` 流水线）**：
+采集拆分为**两个同时进行的步骤**：终端 1 负责翻页采集列表索引与 UUID，终端 2 持续监听 SQLite 新入库记录并同步拉取完整公告正文（两个进程使用独立的 Chrome 配置目录，互不干扰）。
 
-### 第 1 步：单窗口快速翻列表（`--list-only`，不干等详情）
+### 步骤 1（终端 1）：采集列表索引
 
-只开 **1 个** Chrome 窗口，您只负责划滑块，脚本在列表 JSON 落地瞬间自动翻下一页。按 `Ctrl+C` 可随时中断，SQLite 会自动记住断点页码，下次自动续采：
-
-```bash
-# 1) 优先采集【中标候选人公示】列表（自动从断点页继续；--max-pages 0 表示不限页数，也可改成 50 / 100 分批采）
-.venv/bin/miit-crawler assist --target candidate_publicity --list-only --max-pages 50
-
-# 2) 采集【中标结果公示】列表
-.venv/bin/miit-crawler assist --target result_publicity --list-only --max-pages 50
-
-# 3) 采集【中标业绩公示】列表
-.venv/bin/miit-crawler assist --target performance_publicity --list-only --max-pages 50
-
-# 4) 采集【招标公告】列表（或用 --target bid 顺序采招标公告 -> 资格预审 -> 招标终止）
-.venv/bin/miit-crawler assist --target bid_bulletin --list-only --max-pages 50
-```
-
-> 按时间范围分段采集示例（例如只采 2026 年）：
-> ```bash
-> .venv/bin/miit-crawler assist \
->   --target candidate_publicity --list-only \
->   --start-date 2026-01-01 --end-date 2026-12-31 --max-pages 0
-> ```
-
-### 第 2 步：无人值守补采全部全文（`details`）
-
-**方式 A（最稳，零并发）**：等第 1 步划完并退出后，单独运行 `details` 拉齐所有已收集 UUID 的完整公告正文（默认严格串行 `--concurrency 1` + 平滑间隔 `0.7～1.1s`，避免触发网关瞬时并发限流，上方滚完整标题、底部固定进度条；`--limit 0` 表示补齐全部待采记录）：
+根据要抓取的内容选择对应命令（`--max-pages 0` 表示自动从断点续采至末页）：
 
 ```bash
-# 优先补齐全部【中标信息】详情全文
-.venv/bin/miit-crawler details --target award --limit 0
+# ===== 一、中标信息 =====
+# 顺序采集中标全部 3 类（中标候选人公示 -> 中标结果公示 -> 中标业绩公示）
+.venv/bin/miit-tenders assist --target award --list-only --max-pages 0
 
-# 再补齐全部【招标信息】详情全文
-.venv/bin/miit-crawler details --target bid --limit 0
+# 1) 中标候选人公示
+.venv/bin/miit-tenders assist --target candidate_publicity --list-only --max-pages 0
 
-# 或一次性补齐全部中标 + 招标待采详情（如网关较敏感可放宽 --delay-min 1.2 --delay-max 1.8）
-.venv/bin/miit-crawler details --target all --limit 0
+# 2) 中标结果公示
+.venv/bin/miit-tenders assist --target result_publicity --list-only --max-pages 0
+
+# 3) 中标业绩公示
+.venv/bin/miit-tenders assist --target performance_publicity --list-only --max-pages 0
+
+# ===== 二、招标信息 =====
+# 顺序采集招标全部 3 类（招标公告 -> 资格预审公告 -> 招标终止公告）
+.venv/bin/miit-tenders assist --target bid --list-only --max-pages 0
+
+# 4) 招标公告
+.venv/bin/miit-tenders assist --target bid_bulletin --list-only --max-pages 0
+
+# 5) 资格预审公告
+.venv/bin/miit-tenders assist --target prequalification --list-only --max-pages 0
+
+# 6) 招标终止公告
+.venv/bin/miit-tenders assist --target termination --list-only --max-pages 0
+
+# ===== 三、全量（中标 + 招标全部 6 类） =====
+.venv/bin/miit-tenders assist --target all --list-only --max-pages 0
 ```
 
-**方式 B（流水线并行：边划列表边拉全文）**：由于只有第 1 步触发滑块验证、第 2 步使用独立 Chrome 配置目录（`details-worker`）且仅发温和串行 `GET` 详情请求，可在两个终端里**同时运行**：
+#### 调整每页条数（`--page-size`，上限 `1000`）
+
+站点默认每页返回 `15` 条，可通过 `--page-size N`（兼容旧别名 `--list-limit N`）自定义每页条数，支持 `1`～`1000`（设为 `0` 或省略则保持站点默认 `15` 条）：
 
 ```bash
-# 终端 1：专心划滑块收集 UUID 清单
-.venv/bin/miit-crawler assist --target candidate_publicity --list-only --max-pages 0
+# 示例：每页采集 1000 条（中标候选人公示）
+.venv/bin/miit-tenders assist --target candidate_publicity --list-only --page-size 1000 --max-pages 0
 
-# 终端 2：持续监听 SQLite 新入库 UUID，边翻页边拉取全文（上方打印完整标题 + 底部固定进度条）
-.venv/bin/miit-crawler details --target all --limit 0 --follow
+# 也可设为其他数值，例如 100 / 300 / 500
+.venv/bin/miit-tenders assist --target bid_bulletin --list-only --page-size 500 --max-pages 0
 ```
 
-### 第 3 步：一键结构化清洗并导出多格式数据集（`clean`）
+- **动态适配**：修改 `--page-size` 后，列表响应超时、DOM 等待超时、翻页间隔与末页判定会自动按页大小缩放；切换页大小时，断点按**已覆盖记录数**自动换算页码，不会跳空漏采。
+- **服务端为准**：若服务端实际返回的 `pageSize` 小于请求值，程序会自动同步为服务端返回的值继续运行。
+- **修改上限常量**：当前客户端上限为 `1000`（定义在 `src/miit_tenders/collector/pagination.py` 的 `MAX_PAGE_SIZE`），如需调整该上限可直接修改此常量。
+
+#### 按发布日期分段采集
+
+```bash
+.venv/bin/miit-tenders assist --target candidate_publicity --list-only \
+  --start-date 2026-01-01 --end-date 2026-12-31 --max-pages 0
+```
+
+### 步骤 2（终端 2，与步骤 1 同时运行）：同步拉取公告全文
+
+在另一个终端中启动 `details --follow`，默认串行、请求间隔 `0.8`～`1.2` 秒，边翻页边自动补齐全部公告正文：
+
+```bash
+# 持续监听并拉取全部新增公告全文（推荐，可配合终端 1 任意栏目）
+.venv/bin/miit-tenders details --target all --limit 0 --follow
+
+# 按大类监听拉取
+.venv/bin/miit-tenders details --target award --limit 0 --follow                   # 全部中标信息
+.venv/bin/miit-tenders details --target bid --limit 0 --follow                     # 全部招标信息
+
+# 按单个子栏目监听拉取
+.venv/bin/miit-tenders details --target candidate_publicity --limit 0 --follow     # 中标候选人公示
+.venv/bin/miit-tenders details --target result_publicity --limit 0 --follow        # 中标结果公示
+.venv/bin/miit-tenders details --target performance_publicity --limit 0 --follow   # 中标业绩公示
+.venv/bin/miit-tenders details --target bid_bulletin --limit 0 --follow            # 招标公告
+.venv/bin/miit-tenders details --target prequalification --limit 0 --follow        # 资格预审公告
+.venv/bin/miit-tenders details --target termination --limit 0 --follow             # 招标终止公告
+```
+
+---
+
+## 三、数据清洗与进度查看
+
+### 结构化清洗与导出（`clean`）
 
 ```bash
 # 清洗全部已采集公告并导出 SQLite / CSV / Parquet / Excel
-.venv/bin/miit-crawler clean
+.venv/bin/miit-tenders clean
 
-# 仅清洗中标信息
-.venv/bin/miit-crawler clean --category award
+# 仅清洗中标信息 / 仅清洗招标信息
+.venv/bin/miit-tenders clean --category award
+.venv/bin/miit-tenders clean --category bid
 
-# 仅清洗招标信息
-.venv/bin/miit-crawler clean --category bid
+# 仅清洗指定子栏目（示例）
+.venv/bin/miit-tenders clean --subtype candidate_publicity
 
-# 数据量很大（如超过数万条）时跳过 Excel 生成以提速
-.venv/bin/miit-crawler clean --no-xlsx
+# 数据量较大时跳过 Excel 生成以提速
+.venv/bin/miit-tenders clean --no-xlsx
 ```
 
-### 第 4 步：随时查看采集进度看板（`status`）
+### 查看采集进度（`status`）
 
 ```bash
-.venv/bin/miit-crawler status
-```
-
-### 减少翻页次数（`--list-limit`）
-
-站点的列表接口由前端把请求体里的 `limit` 固定为 `15`，页面本身没有「每页条数」选择器。工具支持在请求发出前把这个分页参数改写为更大的值，用更少的请求覆盖同样的数据量，从而减少需要人工滑块的次数：
-
-```bash
-# 先小范围验证服务端是否接受：只翻 1 页，确认页数与条数正常
-.venv/bin/miit-crawler assist --target candidate_publicity --list-only \
-  --list-limit 50 --max-pages 1
-```
-
-- 上限为 `1000`，实际能取多大由服务端决定：若服务端返回的 `pageSize` 更小，工具会打印提示并**按服务端的值继续**，不会退回默认 15 条，也不会反复重试。
-- 列表响应里每条都带公告全文（`contentClob`），单页条数越大单次响应越大，建议 `100 → 200 → 300` 逐级试探，以服务端稳定接受为准。
-- 断点按**已覆盖记录数**换算：例如 15 条/页采到第 590 页后改用 100 条/页，会从第 89 页续采，而不是第 591 页，避免页边界错位造成漏采。
-- 该选项**只调整分页参数，不触及滑块验证**：每个列表请求仍会照常弹出验证码并等待人工完成。
-- 风险自担：这属于改写前端固定的请求参数，站点若将其视为异常访问，可能影响后续采集。建议先用 `--max-pages 1` 试探；不要为追求更少验证去拆分或绕过服务端的任何限制。
-
----
-
-## 三、其他可用采集模式
-
-### 模式 A：单窗口「边翻页边点详情」（`assist` 默认模式）
-适合少量抽样（例如 5～20 页），每过一次滑块自动点击本页 15 条详情及关联公告后再翻下一页：
-
-```bash
-# 采集中标候选人公示 10 页（含全文与关联公告）
-.venv/bin/miit-crawler assist --target candidate_publicity --max-pages 10
-
-# 顺序采集中标三子类各 20 页
-.venv/bin/miit-crawler assist --target award --max-pages 20
-
-# 顺序采集招标三子类各 20 页
-.venv/bin/miit-crawler assist --target bid --max-pages 20
-```
-
-### 模式 B：纯人工浏览被动记录模式（`watch`）
-如果您希望完全由自己控制浏览器里的筛选、翻页和点击，脚本仅在后台被动监听并将所有看过的列表与全文详情无损落盘：
-
-```bash
-.venv/bin/miit-crawler watch
-```
-
-### 快捷脚本（`scripts/`）
-
-```bash
-bash scripts/01_collect_awards.sh      # 采集中标信息（可追加 CLI 参数，如 --list-only --max-pages 50）
-bash scripts/02_collect_bids.sh        # 采集招标信息
-bash scripts/03_fetch_details.sh       # 补采未拉取的中标详情全文
-bash scripts/04_clean_and_export.sh    # 清洗并导出结构化数据
+.venv/bin/miit-tenders status
 ```
 
 ---
 
-## 四、常用 CLI 参数速查
+## 四、完整 CLI 参数速查
 
-| 参数 | 说明 |
-| :--- | :--- |
-| `--target` | `award`（中标三子类）/ `bid`（招标三子类）/ `all` / 单个或逗号分隔子类型：`candidate_publicity`、`result_publicity`、`performance_publicity`、`bid_bulletin`、`prequalification`、`termination` |
-| `--list-only` | `assist` 专用：仅记录列表索引与 UUID，不逐条点击详情（配合 `details` 使用） |
-| `--max-pages N` | 每个子栏目本次最多采集页数；设为 `0` 表示不限页数直到末页 |
-| `--start-page N` | 手动指定起始页码（默认从 `1` 或 SQLite 断点页的下一页续采） |
-| `--no-resume` | 忽略 SQLite 历史断点，强制从 `--start-page` 重新开始 |
-| `--start-date` / `--end-date` | 按发布日期过滤，格式 `YYYY-MM-DD` |
-| `--all-validity` | 显式勾选“全部”有效期并点击查询（默认关闭，避免站点已返回全量时多弹一次验证码） |
-| `--list-limit N` | `assist` 专用：改写列表请求的单页条数（`0`=站点默认 `15`，上限 `1000`），服务端限制更小时按实际值继续；不绕过滑块验证 |
-| `--limit N` | `details` 专用：本次最多补采条数；设为 `0` 表示补齐全部待采记录 |
-| `--follow` | `details` 专用：持续监听 SQLite 新入库 UUID，适合与第一步 `--list-only` 同时并行运行 |
-| `--poll-interval S` | `details --follow` 轮询间隔秒数（默认 `5.0`） |
-| `--concurrency N` | `details` 专用：每批拉取详情条数（默认 `1` 严格串行防限流，上限 `4`） |
-| `--delay-min` / `--delay-max` | `details` 专用：每次拉取后的礼貌停顿区间秒数（默认 `0.7` ~ `1.1`，下限 `0.4`） |
+### 全局参数（放在子命令之前）
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--root PATH` | 自动定位 | 项目根目录路径（默认向上查找 `pyproject.toml` 所在目录） |
+| `-v` / `--verbose` | 关闭 | 输出 `DEBUG` 级详细运行日志到 `logs/miit_tenders.log` |
+
+### 步骤 1：`assist` 参数
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--target TARGET` | `award` | 采集目标：`all` / `award` / `bid` / 单个或多个逗号分隔子栏目：`candidate_publicity`、`result_publicity`、`performance_publicity`、`bid_bulletin`、`prequalification`、`termination` |
+| `--list-only` | 关闭 | 仅采集列表索引与 UUID，不逐条点击详情（配合步骤 2 `details --follow` 使用） |
+| `--page-size N`（别名 `--list-limit N`） | `0` | 自定义每页条数；`0` 为站点默认 `15`，最大 `1000`（上限由 `src/miit_tenders/collector/pagination.py` 的 `MAX_PAGE_SIZE` 控制，实际值以服务端返回为准） |
+| `--max-pages N` | `20` | 每个子栏目本次最多采集页数；设为 `0` 表示采至末页 |
+| `--start-page N` | `1` | 手动指定起始页码（传入 `> 1` 时按补采模式运行，仅重试当前页） |
+| `--no-resume` | 关闭 | 忽略 SQLite 历史断点，强制从 `--start-page` 重新开始 |
+| `--start-date YYYY-MM-DD` | 空 | 按发布开始日期筛选（需与 `--end-date` 同时传入） |
+| `--end-date YYYY-MM-DD` | 空 | 按发布结束日期筛选（需与 `--start-date` 同时传入） |
+| `--all-validity` | 关闭 | 显式勾选页面“全部”有效期并点击查询 |
+| `--channel NAME` | `chrome` | 浏览器通道：`chrome`（复用系统 Chrome）或 `chromium`（Playwright 内置） |
+| `--profile-name NAME` | `default` | 浏览器持久化配置目录名（保存在 `data/browser_profile/`） |
+| `--window-pos X,Y` | 空 | 浏览器窗口初始屏幕坐标，如 `20,40` |
+| `--window-size W,H` | `960,820` | 浏览器窗口初始宽高 |
+
+### 步骤 2：`details` 参数
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--target TARGET` | `award` | 拉取目标：`all` / `award` / `bid` / 单个或多个逗号分隔子栏目名 |
+| `--limit N` | `200` | 本次最多拉取条数；设为 `0` 表示补齐全部待采记录 |
+| `--follow` | 关闭 | 持续监听模式：队列为空时不退出，定时轮询 SQLite 新入库记录（与步骤 1 并行） |
+| `--poll-interval S` | `5.0` | `--follow` 模式下轮询新记录的间隔秒数 |
+| `--concurrency N` | `1` | 每批并发拉取条数（默认 `1` 串行，上限 `4`） |
+| `--delay-min S` | `0.8` | 每次请求后的最小间隔秒数（下限 `0.4`） |
+| `--delay-max S` | `1.2` | 每次请求后的最大间隔秒数 |
+| `--channel NAME` | `chrome` | 浏览器通道（`chrome` / `chromium`） |
+| `--profile-name NAME` | `details-worker` | 独立浏览器配置目录名（与步骤 1 隔离，避免目录锁冲突） |
+
+### 清洗导出：`clean` 参数
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--category {award,bid}` | 全部 | 仅清洗指定大类（省略则清洗全部已采集数据） |
+| `--subtype NAME` | 全部 | 仅清洗指定子栏目 |
+| `--include-list-only` | 关闭 | 将仅采集列表、尚未拉取正文的记录也写入公告主表 |
+| `--no-xlsx` | 关闭 | 跳过 Excel（`.xlsx`）汇总簿导出，大数据集时可提速 |
+| `--no-parquet` | 关闭 | 跳过 Parquet 文件导出 |
+
+> 默认采集节奏和导出作者配置也可在 `config/categories.yaml` 中统一修改。
 
 ---
 
-## 五、输出目录与结构化字段说明
+## 五、目录结构与输出说明
 
-### 目录结构
 ```text
 .
-├── config/categories.yaml               # 栏目、已知接口与礼貌速率配置
+├── config/categories.yaml     # 栏目、接口与默认节奏配置
 ├── data/
-│   ├── raw/                             # 原始数据只增不改（支持反复调整规则重新 clean）
-│   │   ├── lists/<category>/<subtype>/  # 列表页原始 JSONL
-│   │   ├── details/<category>/<subtype>/<shard>/<uuid>.json  # 完整原始 JSON + HTML
-│   │   └── dictionaries/                # 监管单位/项目类型/招标人分类字典
-│   ├── state/crawl_state.db             # SQLite 去重、详情状态与断点续传库
-│   ├── processed/                       # clean 命令导出的结构化结果
-│   └── browser_profile/                 # Playwright 持久化 Chrome 目录
-├── logs/miit_crawler.log                # 详细运行日志
-├── scripts/                             # 快捷运行脚本
-├── src/miit_crawler/                    # 核心源码（storage / collector / cleaning / cli）
-└── tests/                               # 单元测试
+│   ├── raw/                   # 原始 JSON/HTML（只增不改，可反复重跑 clean）
+│   ├── state/crawl_state.db   # SQLite 去重、全文状态与断点库
+│   ├── processed/             # clean 导出的结构化数据集
+│   └── browser_profile/       # Playwright 持久化 Chrome 配置目录
+├── logs/miit_tenders.log      # 运行日志
+├── src/miit_tenders/          # 核心源码
+└── tests/                     # 单元测试（.venv/bin/pytest -v）
 ```
 
 ### `data/processed/` 导出文件
+
 - `structured_announcements.db`：SQLite 四张规范化表（`announcements`、`award_candidates`、`related_announcements`、`attachments`）
-- `announcements_all.csv` / `announcements_award.csv` / `announcements_bid.csv` / `award_candidates.csv` / `related_announcements.csv` / `attachments.csv`（UTF-8-SIG，Excel 直接打开无乱码）
-- `announcements_all.parquet` / `award_candidates.parquet`（适合 pandas / DuckDB / R / Stata 实证分析）
+- `announcements_all.csv` / `announcements_award.csv` / `announcements_bid.csv` / `award_candidates.csv` / `related_announcements.csv` / `attachments.csv`（UTF-8-SIG）
+- `announcements_all.parquet` / `award_candidates.parquet`（适合 pandas / DuckDB / R / Stata 分析）
 - `structured_announcements.xlsx`（多工作表汇总簿）
 
 ### 核心字段
-- **公告主表 (`announcements`)**：
-  - 基础标识：`uuid`、`category`（`award`/`bid`）、`subtype`、`subtype_label`、`bid_id`、`bid_package_id`、`title`、`publish_date`、`sign_date`、`project_name`、`project_code`、`operator_group`（中国移动/中国联通/中国电信/中国铁塔/中国广电/其他）
-  - **高精度 GB/T 2260 行政区划（内置 [yescallop/areacodes](https://github.com/yescallop/areacodes) 1981～2025 历史与现行全量代码表）**：`province`、`province_code`、`city`、`city_code`、`county`、`county_code`、`adcode`（最精细层级的现行 6 位国标码，自动将撤县设区等历史区划映射至现行代码）、`region_level`（`县级` / `地级` / `省级` / `集团/全国` / `未知`）、`region_match_source`
-  - 主体与中标/招标核心字段：`tenderee`（招标人）、`agency`（招标代理机构）、`supervisor`（行政监督部门）、`publicity_start_date` / `publicity_end_date`、`candidate_count`、`first_candidate_name`、`first_candidate_amount_excl_tax_yuan`、`first_candidate_amount_incl_tax_yuan`、`objection_contact` / `objection_phone` / `objection_email`、`bid_method`、`budget_amount_yuan`、`doc_acquire_start` / `doc_acquire_end`、`bid_deadline`、`bid_opening_time`、**`full_text`（完整公告纯文本）**、`parse_warnings`。
-- **中标候选人/中标人明细表 (`award_candidates`)**：通过 `announcement_uuid` 与主表一对多关联，融合官方 `otherInfos` 与正文解析，包含 `lot_name`（标段/标包号）、`rank`（名次）、`candidate_name`、`bid_amount_excl_tax_yuan`（不含税报价，统一折算元）、`tax_rate`、`tax_amount_yuan`、`bid_amount_incl_tax_yuan`（含税报价，元）、`discount_rate`、`share_ratio`（中标份额）、`contract_amount_yuan`、`quality`、`delivery_period`、`evaluation_status`、`project_manager`、`qualification`。
+
+- **公告主表 (`announcements`)**：`uuid`、`category`、`subtype`、`subtype_label`、`bid_id`、`bid_package_id`、`title`、`publish_date`、`sign_date`、`project_name`、`project_code`、`operator_group`（中国移动/中国联通/中国电信/中国铁塔/中国广电/其他）；基于 GB/T 2260（1981～2025）解析的 `province` / `city` / `county` / `adcode` / `region_level`；招标人、代理机构、行政监督部门、公示期、第一中标候选人及报价、招标方式、预算金额、开标时间及 **`full_text`（完整公告纯文本）**。
+- **中标候选人明细表 (`award_candidates`)**：通过 `announcement_uuid` 关联，含标段、名次、候选人名称、不含税/含税报价（折算元）、税率、折扣率、中标份额、工期、质量及项目经理等字段。
 
 ---
 
-## 六、实测避坑与常见问题（FAQ）
+## 六、开源协议与致谢
 
-1. **为什么不要同时开多个“翻页/滑块”窗口并行采集？**
-   - 实测同一 IP 同时运行 2～3 个都会触发 `slideCaptcha` 的列表窗口时，服务端会出现验证状态冲突导致无法过滑块。如果希望并发提速，请使用「**1 个前台 `--list-only` 窗口 + 1 个后台 `details --follow` 进程**」的流水线方式（仅 1 个窗口触碰滑块，且两者共用 WAL 模式 SQLite + 独立 Chrome 目录）。
-2. **为什么第二步 `details` 不需要点进页面，且为什么不能跳过第一步？**
-   - 点进详情页本质上是前端带着 `uuid` 请求 `bidPublicityInfo` / `bidBulletinInfo` JSON 接口获取全文 HTML；因此拿齐 `uuid` 后可直接同源 `fetch` 拉全文，且顺带避开底部关联接口的 5MB 后端报错。
-   - 但每条公告的 `uuid` 是 32 位十六进制随机字符串（非自增数字），无法推算或遍历，必须通过第一步翻列表页获取。
-3. **页面弹出 `StreamConstraintsException: String length (...) exceeds the maximum length (5000000)` 怎么办？**
-   - 这是目标网站自身 Java/Jackson 后端的 5MB 字符串限制 Bug（个别公告正文内嵌超过 5MB 的 base64 图片所致）。在 `details` 模式下脚本会自动识别并跳过该条异常记录继续后续抓取；若浏览器前台因此卡住验证弹窗，按 `Ctrl+C` 终止并重新运行命令即可从断点继续。
-4. **如何运行单元测试验证代码完整性？**
-   ```bash
-   .venv/bin/pytest -v
-   ```
-
----
-
-## 七、开源协议与致谢
-
-- 本项目基于 [MIT License](LICENSE) 开源，仅供学习交流与合规数据整理使用。请严格遵守目标站点的访问频率限制与相关法律法规。
-- 行政区划解析引擎内置的 1981～2025 年 GB/T 2260 县级以上行政区划及历史沿革映射数据源自开源项目 [yescallop/areacodes](https://github.com/yescallop/areacodes)（[CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)）。
+- 本项目基于 [MIT License](LICENSE) 开源，仅供学习交流与数据整理使用。
+- 行政区划映射数据源自开源项目 [yescallop/areacodes](https://github.com/yescallop/areacodes)（[CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)）。

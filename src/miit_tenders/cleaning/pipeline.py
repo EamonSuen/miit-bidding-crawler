@@ -12,15 +12,15 @@ from xml.etree import ElementTree as ET
 import openpyxl
 import pandas as pd
 
-from miit_crawler.config import AppConfig
-from miit_crawler.models import (
+from miit_tenders.config import AppConfig
+from miit_tenders.models import (
     AttachmentRecord,
     AwardCandidateRecord,
     RawDetailRecord,
     RelatedAnnouncementRecord,
     StructuredAnnouncement,
 )
-from miit_crawler.storage import RawStore, StateDB
+from miit_tenders.storage import RawStore, StateDB
 
 from .award_extractor import extract_award_announcement
 from .bid_extractor import extract_bid_announcement

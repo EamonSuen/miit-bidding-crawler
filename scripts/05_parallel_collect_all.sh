@@ -18,19 +18,19 @@ cleanup() {
 }
 trap cleanup INT TERM
 
-PYTHONUNBUFFERED=1 .venv/bin/miit-crawler assist \
+PYTHONUNBUFFERED=1 .venv/bin/miit-tenders assist \
   --target candidate_publicity --max-pages 0 \
   --profile-name w1-cand --window-pos 20,40 --window-size 920,820 \
   > logs/w1_cand.log 2>&1 &
 PID1=$!
 
-PYTHONUNBUFFERED=1 .venv/bin/miit-crawler assist \
+PYTHONUNBUFFERED=1 .venv/bin/miit-tenders assist \
   --target result_publicity,performance_publicity --max-pages 0 \
   --profile-name w2-res --window-pos 340,80 --window-size 920,820 \
   > logs/w2_res.log 2>&1 &
 PID2=$!
 
-PYTHONUNBUFFERED=1 .venv/bin/miit-crawler assist \
+PYTHONUNBUFFERED=1 .venv/bin/miit-tenders assist \
   --target bid --max-pages 0 \
   --profile-name w3-bid --window-pos 660,120 --window-size 920,820 \
   > logs/w3_bid.log 2>&1 &

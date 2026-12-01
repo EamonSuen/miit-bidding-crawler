@@ -1,7 +1,7 @@
 """进度字段单元测试：真实页码与剩余页数应跟随最近一次列表响应。"""
 
-from miit_crawler.collector.browser_collector import BrowserCollector
-from miit_crawler.collector.response_router import ParsedResponse
+from miit_tenders.collector.browser_collector import BrowserCollector
+from miit_tenders.collector.response_router import ParsedResponse
 
 
 def _collector_with(total_pages: int | None) -> BrowserCollector:

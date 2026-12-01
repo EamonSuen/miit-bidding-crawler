@@ -1,7 +1,7 @@
 """招标公告结构化提取单元测试。"""
 
-from miit_crawler.cleaning.bid_extractor import extract_bid_announcement
-from miit_crawler.models import RawDetailRecord
+from miit_tenders.cleaning.bid_extractor import extract_bid_announcement
+from miit_tenders.models import RawDetailRecord
 
 SAMPLE_BID_HTML = """
 <p>2026年中国电信江苏省分公司光缆线路施工公开招标公告</p>

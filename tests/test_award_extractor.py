@@ -1,7 +1,7 @@
 """中标信息（段落式、表格式、单中标人结果）提取单元测试。"""
 
-from miit_crawler.cleaning.award_extractor import extract_award_announcement
-from miit_crawler.models import RawDetailRecord
+from miit_tenders.cleaning.award_extractor import extract_award_announcement
+from miit_tenders.models import RawDetailRecord
 
 
 SAMPLE_PARAGRAPH_HTML = """

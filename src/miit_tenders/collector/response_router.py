@@ -7,8 +7,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from miit_crawler.config import AppConfig
-from miit_crawler.models import RawDetailRecord, RawListItem, utc_now_iso
+from miit_tenders.config import AppConfig
+from miit_tenders.models import RawDetailRecord, RawListItem, utc_now_iso
 
 UUID_KEYS = ("uuid", "id", "publicityId", "bulletinId", "noticeId", "infoId")
 TITLE_KEYS = (

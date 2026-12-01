@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from miit_crawler.models import RawListItem, utc_now_iso
+from miit_tenders.models import RawListItem, utc_now_iso
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS announcements (
@@ -106,6 +107,8 @@ class ListProgress:
     last_page: int
     page_size: int
     covered: int
+    total_pages: int | None = None
+    total_count: int | None = None
 
 
 class StateDB:
@@ -133,16 +136,28 @@ class StateDB:
 
     def upsert_list_items(self, items: list[RawListItem]) -> tuple[int, int]:
         """写入或更新列表项，返回 (新增条数, 更新条数)。"""
+        if not items:
+            return 0, 0
         now = utc_now_iso()
         inserted = 0
         updated = 0
         cur = self.conn.cursor()
+
+        # 批量查询已存在 UUID，减少大页（如 1000 条/页）写入时的 SQL 往返与锁占用时间
+        existing_uuids: set[str] = set()
+        unique_uuids = list(dict.fromkeys(it.uuid for it in items if it.uuid))
+        for start in range(0, len(unique_uuids), 500):
+            chunk = unique_uuids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = cur.execute(
+                f"SELECT uuid FROM announcements WHERE uuid IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            existing_uuids.update(str(r["uuid"]) for r in rows)
+
         for item in items:
-            existing = cur.execute(
-                "SELECT uuid FROM announcements WHERE uuid = ?", (item.uuid,)
-            ).fetchone()
             raw_json_str = json.dumps(item.raw_json, ensure_ascii=False)
-            if existing is None:
+            if item.uuid not in existing_uuids:
                 cur.execute(
                     """
                     INSERT INTO announcements (
@@ -166,6 +181,7 @@ class StateDB:
                         raw_json_str,
                     ),
                 )
+                existing_uuids.add(item.uuid)
                 inserted += 1
             else:
                 cur.execute(
@@ -482,21 +498,31 @@ class StateDB:
         return int(row["max_page"]) if row and row["max_page"] is not None else 0
 
     def get_list_progress(
-        self, category: str, subtype: str, filter_hash: str = "default"
+        self, category: str, subtype: str, filter_hash: str | None = "default"
     ) -> ListProgress | None:
         """按记录偏移（而非单纯页号）汇总列表断点。
 
-        页号只有在页大小一致时才可比较；改动 ``--list-limit`` 后，同样的页号
-        指向完全不同的记录区间，因此这里统一换算成已覆盖的记录条数。
+        页号只有在页大小一致时才可比较；修改单页条数后，同样的页号
+        指向完全不同的记录区间，因此统一换算为已覆盖记录条数。
         """
-        rows = self.conn.execute(
-            """
-            SELECT page_num, item_count, request_body
-            FROM list_pages
-            WHERE category = ? AND subtype = ? AND filter_hash = ?
-            """,
-            (category, subtype, filter_hash),
-        ).fetchall()
+        if filter_hash is None:
+            rows = self.conn.execute(
+                """
+                SELECT page_num, item_count, total_pages, total_count, request_body
+                FROM list_pages
+                WHERE category = ? AND subtype = ?
+                """,
+                (category, subtype),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT page_num, item_count, total_pages, total_count, request_body
+                FROM list_pages
+                WHERE category = ? AND subtype = ? AND filter_hash = ?
+                """,
+                (category, subtype, filter_hash),
+            ).fetchall()
         best: ListProgress | None = None
         for row in rows:
             page = int(row["page_num"] or 0)
@@ -510,8 +536,18 @@ class StateDB:
             if size <= 0:
                 continue
             covered = (page - 1) * size + items
+            total_pages = int(row["total_pages"]) if row["total_pages"] else None
+            total_count = int(row["total_count"]) if row["total_count"] else None
+            if total_pages is None and total_count and size > 0:
+                total_pages = math.ceil(total_count / size)
             if best is None or covered > best.covered:
-                best = ListProgress(last_page=page, page_size=size, covered=covered)
+                best = ListProgress(
+                    last_page=page,
+                    page_size=size,
+                    covered=covered,
+                    total_pages=total_pages,
+                    total_count=total_count,
+                )
         return best
 
     def count_details_progress(
@@ -536,6 +572,48 @@ class StateDB:
         ).fetchone()
         return int(row["done_cnt"]), int(row["pending_cnt"])
 
+    def get_latest_list_progress(
+        self, category: str, subtype: str
+    ) -> ListProgress | None:
+        """按最近一次采集使用的页大小汇总当前栏目最大页进度（用于状态看板展示）。"""
+        rows = self.conn.execute(
+            """
+            SELECT page_num, item_count, total_pages, total_count, request_body
+            FROM list_pages
+            WHERE category = ? AND subtype = ?
+            ORDER BY captured_at DESC, rowid DESC
+            """,
+            (category, subtype),
+        ).fetchall()
+        active_size = 0
+        best: ListProgress | None = None
+        for row in rows:
+            page = int(row["page_num"] or 0)
+            if page <= 0:
+                continue
+            items = max(int(row["item_count"] or 0), 0)
+            size = _page_size_from_request_body(str(row["request_body"] or "")) or items
+            if size <= 0:
+                continue
+            if active_size == 0:
+                active_size = size
+            if size != active_size:
+                continue
+            covered = (page - 1) * size + items
+            total_pages = int(row["total_pages"]) if row["total_pages"] else None
+            total_count = int(row["total_count"]) if row["total_count"] else None
+            if total_pages is None and total_count and size > 0:
+                total_pages = math.ceil(total_count / size)
+            if best is None or page > best.last_page:
+                best = ListProgress(
+                    last_page=page,
+                    page_size=size,
+                    covered=covered,
+                    total_pages=total_pages,
+                    total_count=total_count,
+                )
+        return best
+
     def get_summary_stats(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """
@@ -545,8 +623,8 @@ class StateDB:
                 COUNT(*) AS total_indexed,
                 SUM(CASE WHEN a.detail_fetched = 1 THEN 1 ELSE 0 END) AS detail_fetched,
                 SUM(CASE WHEN a.detail_fetched = 0 THEN 1 ELSE 0 END) AS detail_pending,
-                MIN(NULLIF(a.publish_date, '')) AS min_publish_date,
-                MAX(NULLIF(a.publish_date, '')) AS max_publish_date,
+                MIN(CASE WHEN a.publish_date LIKE '____-__-__' THEN a.publish_date END) AS min_publish_date,
+                MAX(CASE WHEN a.publish_date LIKE '____-__-__' THEN a.publish_date END) AS max_publish_date,
                 (
                     SELECT MAX(lp.page_num)
                     FROM list_pages lp
@@ -562,4 +640,15 @@ class StateDB:
             ORDER BY CASE a.category WHEN 'award' THEN 1 WHEN 'bid' THEN 2 ELSE 9 END, a.subtype
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            prog = self.get_latest_list_progress(
+                str(item["category"]), str(item["subtype"])
+            )
+            item["current_page"] = prog.last_page if prog else None
+            item["current_page_size"] = prog.page_size if prog else None
+            item["current_total_pages"] = prog.total_pages if prog else None
+            item["covered_items"] = prog.covered if prog else 0
+            result.append(item)
+        return result

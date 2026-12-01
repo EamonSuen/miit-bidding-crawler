@@ -72,10 +72,12 @@ endpoints:
     - "/zbtb/gateway/gatewayPublicity/bidBulletinListDoor"
     - "/zbtb/gateway/gatewayExpert/getExpertWarehousingList"
 
-# 合规采集节奏（单位：秒）
+# 采集节奏（单位：秒）
 rate_limit:
   detail_delay_min: 1.0
   detail_delay_max: 2.0
+  details_delay_min: 0.8
+  details_delay_max: 1.2
   page_delay_min: 1.0
   page_delay_max: 2.0
   list_only_page_delay_min: 0.25

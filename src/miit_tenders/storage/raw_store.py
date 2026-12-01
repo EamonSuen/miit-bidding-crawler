@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterator
 
-from miit_crawler.models import RawDetailRecord, utc_now_iso
+from miit_tenders.models import RawDetailRecord, utc_now_iso
 
 
 def _safe_filename(name: str) -> str:
