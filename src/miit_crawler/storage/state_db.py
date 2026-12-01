@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,31 @@ def compute_filter_hash(filters: dict[str, Any] | None = None) -> str:
         return "default"
     canonical = json.dumps(filters, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _page_size_from_request_body(body: str) -> int:
+    """从列表请求体里取出 ``limit``；取不到返回 0。"""
+    try:
+        payload = json.loads(body or "")
+    except (TypeError, ValueError):
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    limit = payload.get("limit")
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
+@dataclass(frozen=True)
+class ListProgress:
+    """列表断点：页号必须和页大小一起看，否则换算出的记录偏移会错位。"""
+
+    last_page: int
+    page_size: int
+    covered: int
 
 
 class StateDB:
@@ -454,6 +480,39 @@ class StateDB:
             (category, subtype, filter_hash),
         ).fetchone()
         return int(row["max_page"]) if row and row["max_page"] is not None else 0
+
+    def get_list_progress(
+        self, category: str, subtype: str, filter_hash: str = "default"
+    ) -> ListProgress | None:
+        """按记录偏移（而非单纯页号）汇总列表断点。
+
+        页号只有在页大小一致时才可比较；改动 ``--list-limit`` 后，同样的页号
+        指向完全不同的记录区间，因此这里统一换算成已覆盖的记录条数。
+        """
+        rows = self.conn.execute(
+            """
+            SELECT page_num, item_count, request_body
+            FROM list_pages
+            WHERE category = ? AND subtype = ? AND filter_hash = ?
+            """,
+            (category, subtype, filter_hash),
+        ).fetchall()
+        best: ListProgress | None = None
+        for row in rows:
+            page = int(row["page_num"] or 0)
+            if page <= 0:
+                continue
+            items = max(int(row["item_count"] or 0), 0)
+            size = _page_size_from_request_body(str(row["request_body"] or ""))
+            if size <= 0:
+                # 老记录没有请求体时，整页的 item_count 等同于页大小
+                size = items
+            if size <= 0:
+                continue
+            covered = (page - 1) * size + items
+            if best is None or covered > best.covered:
+                best = ListProgress(last_page=page, page_size=size, covered=covered)
+        return best
 
     def count_details_progress(
         self, pairs: list[tuple[str, str]]

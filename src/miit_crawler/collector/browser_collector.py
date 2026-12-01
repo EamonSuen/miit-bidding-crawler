@@ -1012,13 +1012,13 @@ class BrowserCollector:
             f"\n[bold magenta]=== 开始采集：{spec.category} / {spec.label} ===[/bold magenta]"
         )
 
-        # 先在进入本次会话切换前读取已有断点页，避免把刚加载的第 1 页误判为“已完成并跳过”
-        prior_last_done = (
-            self.state_db.get_last_captured_page(
+        # 先在进入本次会话切换前读取已有断点，避免把刚加载的第 1 页误判为“已完成并跳过”
+        prior_progress = (
+            self.state_db.get_list_progress(
                 spec.category, spec.key, self.current_filter_hash
             )
             if (resume and start_page == 1)
-            else 0
+            else None
         )
 
         self._ensure_on_subtype(
@@ -1029,13 +1029,24 @@ class BrowserCollector:
             all_validity=all_validity,
         )
 
-        # 4. 计算起始页（支持断点续采）
+        # 4. 计算起始页（支持断点续采；页大小变化时按记录偏移换算，避免跳空）
+        limit_now = self.list_limit or DEFAULT_SITE_LIMIT
+        # 显式指定起始页属于补采：刷新恢复时只重试当前页，不能被更高的历史断点带走
+        explicit_backfill = start_page > 1
         effective_start = start_page
-        if resume and start_page == 1 and prior_last_done >= 1:
-            effective_start = prior_last_done + 1
-            self.console.print(
-                f"[cyan][{self.profile_name}] 检测到断点记录（上次已采至第 {prior_last_done} 页），将跳至第 {effective_start} 页继续。[/cyan]"
-            )
+        if prior_progress and prior_progress.last_page >= 1:
+            effective_start = max(prior_progress.covered // limit_now + 1, 1)
+            if prior_progress.page_size != limit_now:
+                self.console.print(
+                    f"[cyan][{self.profile_name}] 上次按 {prior_progress.page_size} 条/页采至第 "
+                    f"{prior_progress.last_page} 页（约 {prior_progress.covered} 条），本次 "
+                    f"{limit_now} 条/页，已换算为第 {effective_start} 页继续，避免页边界错位。[/cyan]"
+                )
+            else:
+                self.console.print(
+                    f"[cyan][{self.profile_name}] 检测到断点记录（上次已采至第 "
+                    f"{prior_progress.last_page} 页），将跳至第 {effective_start} 页继续。[/cyan]"
+                )
 
         if effective_start > 1:
             self._jump_to_page(page, effective_start, spec.label)
@@ -1086,12 +1097,11 @@ class BrowserCollector:
 
                 def _recover(reason: str, target_pg: int) -> None:
                     """检测到手动刷新或跳离当前子栏目时，自动回到目标栏目并跳回对应页码。"""
-                    # 以状态库中真实已入库的下一页为准，防止重复翻已采页
+                    # 补采时只重试当前页；正常采集时以状态库中已入库的下一页为准
                     db_next = (
-                        self.state_db.get_last_captured_page(
-                            spec.category, spec.key, self.current_filter_hash
-                        )
-                        + 1
+                        target_pg
+                        if explicit_backfill
+                        else self._resume_page(spec.category, spec.key)
                     )
                     resume_pg = max(target_pg, db_next) if resume else target_pg
                     progress.console.print(
@@ -1118,13 +1128,11 @@ class BrowserCollector:
                         # 检测是否因手动刷新离开了目标列表页
                         if not self._is_on_expected_subtype(page, spec):
                             _recover("检测到页面刷新或离开当前栏目", current_page)
-                            current_page = max(
-                                current_page,
-                                self.state_db.get_last_captured_page(
-                                    spec.category, spec.key, self.current_filter_hash
-                                )
-                                + 1,
-                            ) if resume else current_page
+                            current_page = (
+                                max(current_page, self._resume_page(spec.category, spec.key))
+                                if (resume and not explicit_backfill)
+                                else current_page
+                            )
                             continue
 
                         if self.captcha_guard.wait_for_human(
@@ -1450,6 +1458,16 @@ class BrowserCollector:
     @staticmethod
     def _polite_sleep(min_s: float, max_s: float) -> None:
         time.sleep(random.uniform(min_s, max_s))
+
+    def _resume_page(self, category: str, subtype: str) -> int:
+        """按已覆盖记录数换算成当前页大小下的下一页，避免改页大小后跳空。"""
+        progress = self.state_db.get_list_progress(
+            category, subtype, self.current_filter_hash
+        )
+        if progress is None or progress.last_page < 1:
+            return 1
+        limit_now = self.list_limit or DEFAULT_SITE_LIMIT
+        return max(progress.covered // limit_now + 1, 1)
 
     def _list_limit_label(self) -> str:
         effective = self.session_stats.get("list_limit_effective") or 0
