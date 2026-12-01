@@ -841,6 +841,80 @@ class BrowserCollector:
                 return
             time.sleep(0.1)
 
+    def _ensure_on_subtype(
+        self,
+        page: Any,
+        spec: SubtypeSpec,
+        *,
+        start_date: str,
+        end_date: str,
+        all_validity: bool,
+    ) -> None:
+        """确保浏览器停留在目标子栏目列表页（用于首次进入或手动刷新后的自愈恢复）。"""
+        if page.is_closed():
+            return
+        if "/gateway/list" not in page.url:
+            self._open_list_gateway(page, preferred_category=spec.category)
+
+        # 1. 仅当当前未处于该主栏目时才点击左侧主栏目（忽略换行精准点击）
+        if not self._is_text_currently_visible(page, spec.label):
+            prev_pages = self.session_stats["list_pages"]
+            if self._click_sidebar_category(page, spec.category):
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    if (
+                        self.captcha_guard.is_captcha_visible(page)
+                        or self.session_stats["list_pages"] > prev_pages
+                    ):
+                        break
+                    time.sleep(0.25)
+                if self.captcha_guard.wait_for_human(
+                    page, f"[{self.profile_name}] 切换主栏目：{spec.sidebar_label}"
+                ):
+                    self.session_stats["captchas_waited"] += 1
+                self._wait_for_list_loaded(page, prev_pages)
+
+        # 2. 仅当目标子标签尚未高亮激活时才点击切换子标签（exact=True 防误点左侧栏）
+        if not self._is_subtab_active(page, spec.label):
+            prev_pages = self.session_stats["list_pages"]
+            subtab = page.get_by_text(spec.label, exact=True).first
+            if subtab.is_visible(timeout=5_000):
+                subtab.click()
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    if (
+                        self.captcha_guard.is_captcha_visible(page)
+                        or self.session_stats["list_pages"] > prev_pages
+                    ):
+                        break
+                    time.sleep(0.25)
+                if self.captcha_guard.wait_for_human(
+                    page, f"[{self.profile_name}] 切换子标签：{spec.label}"
+                ):
+                    self.session_stats["captchas_waited"] += 1
+                self._wait_for_list_loaded(page, prev_pages)
+
+        # 3. 仅在用户显式指定筛选条件时才点“查询”
+        self._apply_filters(
+            page,
+            start_date=start_date,
+            end_date=end_date,
+            all_validity=all_validity,
+            label=spec.label,
+        )
+
+    def _is_on_expected_subtype(self, page: Any, spec: SubtypeSpec) -> bool:
+        if page.is_closed():
+            return False
+        try:
+            if "/gateway/list" not in page.url:
+                return False
+            return self._is_text_currently_visible(page, spec.label) and self._is_subtab_active(
+                page, spec.label
+            )
+        except Exception:
+            return False
+
     def _collect_subtype(
         self,
         page: Any,
@@ -869,44 +943,12 @@ class BrowserCollector:
             else 0
         )
 
-        # 1. 仅当当前未处于该主栏目时才点击左侧主栏目（忽略换行精准点击）
-        if not self._is_text_currently_visible(page, spec.label):
-            prev_pages = self.session_stats["list_pages"]
-            if self._click_sidebar_category(page, spec.category):
-                # 等待滑块弹窗或列表加载
-                deadline = time.monotonic() + 6.0
-                while time.monotonic() < deadline:
-                    if self.captcha_guard.is_captcha_visible(page) or self.session_stats["list_pages"] > prev_pages:
-                        break
-                    time.sleep(0.3)
-                if self.captcha_guard.wait_for_human(
-                    page, f"[{self.profile_name}] 切换主栏目：{spec.sidebar_label}"
-                ):
-                    self.session_stats["captchas_waited"] += 1
-                self._wait_for_list_loaded(page, prev_pages)
-
-        # 2. 仅当目标子标签尚未高亮激活时才点击切换子标签（exact=True 防误点左侧栏）
-        if not self._is_subtab_active(page, spec.label):
-            prev_pages = self.session_stats["list_pages"]
-            subtab = page.get_by_text(spec.label, exact=True).first
-            if subtab.is_visible(timeout=5_000):
-                subtab.click()
-                deadline = time.monotonic() + 6.0
-                while time.monotonic() < deadline:
-                    if self.captcha_guard.is_captcha_visible(page) or self.session_stats["list_pages"] > prev_pages:
-                        break
-                    time.sleep(0.3)
-                if self.captcha_guard.wait_for_human(page, f"[{self.profile_name}] 切换子标签：{spec.label}"):
-                    self.session_stats["captchas_waited"] += 1
-                self._wait_for_list_loaded(page, prev_pages)
-
-        # 3. 仅在用户显式指定筛选条件时才点“查询”，避免无意义的二次验证码
-        self._apply_filters(
+        self._ensure_on_subtype(
             page,
+            spec,
             start_date=start_date,
             end_date=end_date,
             all_validity=all_validity,
-            label=spec.label,
         )
 
         # 4. 计算起始页（支持断点续采）
@@ -920,7 +962,7 @@ class BrowserCollector:
         if effective_start > 1:
             self._jump_to_page(page, effective_start, spec.label)
 
-        # 5. 逐页采集（max_pages <= 0 表示全量采至最后一页），底部固定实时进度条
+        # 5. 逐页采集（max_pages <= 0 表示全量采至最后一页），支持手动刷新自愈恢复
         pages_processed = 0
         current_page = effective_start
         start_ts = time.monotonic()
@@ -964,84 +1006,135 @@ class BrowserCollector:
                 def _set_status(msg: str) -> None:
                     progress.update(task_id, status=msg)
 
+                def _recover(reason: str, target_pg: int) -> None:
+                    """检测到手动刷新或跳离当前子栏目时，自动回到目标栏目并跳回对应页码。"""
+                    # 以状态库中真实已入库的下一页为准，防止重复翻已采页
+                    db_next = (
+                        self.state_db.get_last_captured_page(
+                            spec.category, spec.key, self.current_filter_hash
+                        )
+                        + 1
+                    )
+                    resume_pg = max(target_pg, db_next) if resume else target_pg
+                    progress.console.print(
+                        f"[yellow]↻ {reason}，正在自动恢复至「{spec.label}」第 {resume_pg} 页...[/yellow]"
+                    )
+                    _set_status("[yellow]刷新恢复中...[/yellow]")
+                    time.sleep(1.2)
+                    self._ensure_on_subtype(
+                        page,
+                        spec,
+                        start_date=start_date,
+                        end_date=end_date,
+                        all_validity=all_validity,
+                    )
+                    if resume_pg > 1 and not page.is_closed():
+                        self._jump_to_page(page, resume_pg, spec.label)
+
                 self.captcha_guard.status_callback = _set_status
 
                 while max_pages <= 0 or pages_processed < max_pages:
                     if page.is_closed():
                         break
-                    if self.captcha_guard.wait_for_human(
-                        page, f"[{self.profile_name}] {spec.label} 第 {current_page} 页"
-                    ):
-                        self.session_stats["captchas_waited"] += 1
+                    try:
+                        # 检测是否因手动刷新离开了目标列表页
+                        if not self._is_on_expected_subtype(page, spec):
+                            _recover("检测到页面刷新或离开当前栏目", current_page)
+                            current_page = max(
+                                current_page,
+                                self.state_db.get_last_captured_page(
+                                    spec.category, spec.key, self.current_filter_hash
+                                )
+                                + 1,
+                            ) if resume else current_page
+                            continue
 
-                    # 若列表尚未渲染出条目，最多再等 6 秒避免过早判空或误判末页
-                    if not (self.last_list_event and self.last_list_event.list_items):
-                        self._wait_for_list_loaded(
-                            page, self.session_stats["list_pages"] - 1, timeout_s=6.0
+                        if self.captcha_guard.wait_for_human(
+                            page, f"[{self.profile_name}] {spec.label} 第 {current_page} 页"
+                        ):
+                            self.session_stats["captchas_waited"] += 1
+
+                        if not self._is_on_expected_subtype(page, spec):
+                            _recover("验证期间检测到页面刷新", current_page)
+                            continue
+
+                        # 若列表尚未渲染出条目，最多再等 6 秒避免过早判空
+                        if not (self.last_list_event and self.last_list_event.list_items):
+                            self._wait_for_list_loaded(
+                                page, self.session_stats["list_pages"] - 1, timeout_s=6.0
+                            )
+
+                        if fetch_details:
+                            _set_status("[cyan]采本页详情...[/cyan]")
+                            time.sleep(0.6)
+                            self._collect_current_page_details(page, spec)
+
+                        pages_processed += 1
+                        elapsed_min = max((time.monotonic() - start_ts) / 60.0, 1e-6)
+                        page_rate = pages_processed / elapsed_min
+                        if self.last_list_event and self.last_list_event.total_pages:
+                            remote_pages = self.last_list_event.total_pages
+
+                        if max_pages > 0:
+                            bar_total = max_pages
+                            bar_done = pages_processed
+                        else:
+                            bar_total = max(remote_pages, current_page, 1)
+                            bar_done = min(current_page, bar_total)
+
+                        progress.update(
+                            task_id,
+                            total=bar_total,
+                            completed=bar_done,
+                            rate=f"{page_rate:.1f} 页/分",
+                            date_pos=self._active_list_latest_date or "----",
+                            status="[green]本页完成[/green]",
                         )
 
-                    if fetch_details:
-                        _set_status("[cyan]采本页详情...[/cyan]")
-                        time.sleep(0.6)
-                        self._collect_current_page_details(page, spec)
+                        if max_pages > 0 and pages_processed >= max_pages:
+                            break
 
-                    pages_processed += 1
-                    elapsed_min = max((time.monotonic() - start_ts) / 60.0, 1e-6)
-                    page_rate = pages_processed / elapsed_min
-                    if self.last_list_event and self.last_list_event.total_pages:
-                        remote_pages = self.last_list_event.total_pages
+                        if page.is_closed():
+                            break
 
-                    if max_pages > 0:
-                        bar_total = max_pages
-                        bar_done = pages_processed
-                    else:
-                        bar_total = max(remote_pages, current_page, 1)
-                        bar_done = min(current_page, bar_total)
-
-                    progress.update(
-                        task_id,
-                        total=bar_total,
-                        completed=bar_done,
-                        rate=f"{page_rate:.1f} 页/分",
-                        date_pos=self._active_list_latest_date or "----",
-                        status="[green]本页完成[/green]",
-                    )
-
-                    if max_pages > 0 and pages_processed >= max_pages:
-                        break
-
-                    if page.is_closed():
-                        break
-
-                    # 若列表仍是空页且可能刚取消验证，不再误判“已到达最后一页”
-                    if not (self.last_list_event and self.last_list_event.list_items):
-                        progress.console.print(
-                            f"[yellow][{self.profile_name}] {spec.label} 当前页未检测到列表数据（可能未完成验证），暂停本子栏目。[/yellow]"
+                        _set_status(f"[cyan]翻至第 {current_page + 1} 页...[/cyan]")
+                        prev_pages = self.session_stats["list_pages"]
+                        next_state = self._click_next_page(
+                            page,
+                            current_page + 1,
+                            spec.label,
+                            prev_pages=prev_pages,
+                            remote_total_pages=remote_pages,
                         )
-                        break
+                        if next_state == "end":
+                            progress.console.print(
+                                f"[green][{self.profile_name}] {spec.label} 已到达最后一页，本子栏目采集结束。[/green]"
+                            )
+                            break
+                        if next_state == "lost":
+                            _recover("翻页时检测到页面刷新或元素重载", current_page + 1)
+                            continue
 
-                    _set_status(f"[cyan]翻至第 {current_page + 1} 页...[/cyan]")
-                    prev_pages = self.session_stats["list_pages"]
-                    if not self._click_next_page(
-                        page, current_page + 1, spec.label, prev_pages=prev_pages
-                    ):
-                        progress.console.print(
-                            f"[green][{self.profile_name}] {spec.label} 已到达最后一页，本子栏目采集结束。[/green]"
-                        )
-                        break
-                    self._wait_for_list_loaded(page, prev_pages)
+                        self._wait_for_list_loaded(page, prev_pages)
+                        current_page += 1
 
-                    current_page += 1
-                    if fetch_details:
-                        self._polite_sleep(
-                            self.config.rate_limit.page_delay_min,
-                            self.config.rate_limit.page_delay_max,
-                        )
-                    else:
-                        self._polite_sleep(
-                            self.config.rate_limit.list_only_page_delay_min,
-                            self.config.rate_limit.list_only_page_delay_max,
-                        )
+                        if fetch_details:
+                            self._polite_sleep(
+                                self.config.rate_limit.page_delay_min,
+                                self.config.rate_limit.page_delay_max,
+                            )
+                        else:
+                            self._polite_sleep(
+                                self.config.rate_limit.list_only_page_delay_min,
+                                self.config.rate_limit.list_only_page_delay_max,
+                            )
+                    except KeyboardInterrupt:
+                        raise
+                    except Exception as exc:
+                        if page.is_closed() or "closed" in str(exc).lower():
+                            break
+                        logger.warning("单页循环捕获瞬时异常，尝试自愈恢复：%s", exc)
+                        _recover("页面刷新导致上下文重建", current_page)
         finally:
             self.captcha_guard.status_callback = None
             self._active_progress = None
@@ -1091,26 +1184,50 @@ class BrowserCollector:
         try:
             jump_input = page.locator(".el-pagination__editor input").first
             if jump_input.is_visible(timeout=3_000):
+                prev_pages = self.session_stats["list_pages"]
                 jump_input.fill(str(target_page))
                 jump_input.press("Enter")
-                time.sleep(1.0)
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    if (
+                        self.captcha_guard.is_captcha_visible(page)
+                        or self.session_stats["list_pages"] > prev_pages
+                    ):
+                        break
+                    time.sleep(0.1)
                 if self.captcha_guard.wait_for_human(page, f"{label} 跳转至第 {target_page} 页"):
                     self.session_stats["captchas_waited"] += 1
+                self._wait_for_list_loaded(page, prev_pages)
         except Exception as exc:
-            self.console.print(f"[yellow]自动跳页失败 ({exc})，请直接在浏览器翻到目标页。[/yellow]")
+            out_console = (
+                self._active_progress.console if self._active_progress is not None else self.console
+            )
+            out_console.print(f"[yellow]自动跳页失败 ({exc})，请直接在浏览器翻到目标页。[/yellow]")
 
     def _click_next_page(
-        self, page: Any, next_page_num: int, label: str, *, prev_pages: int | None = None
-    ) -> bool:
+        self,
+        page: Any,
+        next_page_num: int,
+        label: str,
+        *,
+        prev_pages: int | None = None,
+        remote_total_pages: int = 0,
+    ) -> str:
+        """点击下一页，返回 'clicked' / 'end'（确认到达真实末页） / 'lost'（刷新或页面脱离）。"""
         next_btn = page.locator("button.btn-next").first
         try:
             if not next_btn.is_visible(timeout=3_000):
-                return False
+                return "lost"
             if next_btn.is_disabled():
-                return False
+                # 仅当确实已到达远端总页数时才判定为末页；否则视为刷新清空状态触发自愈
+                if remote_total_pages > 0 and next_page_num > remote_total_pages:
+                    return "end"
+                if remote_total_pages == 0 and self.last_list_event and self.last_list_event.list_items:
+                    return "end"
+                return "lost"
             base_pages = prev_pages if prev_pages is not None else self.session_stats["list_pages"]
             next_btn.click()
-            # 事件驱动等待：滑块弹窗或新页列表一出现即立刻继续，消除无谓 1 秒硬等待
+            # 事件驱动等待：滑块弹窗或新页列表一出现即立刻继续
             deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline:
                 if (
@@ -1121,9 +1238,11 @@ class BrowserCollector:
                 time.sleep(0.1)
             if self.captcha_guard.wait_for_human(page, f"{label} 翻至第 {next_page_num} 页"):
                 self.session_stats["captchas_waited"] += 1
-            return True
+            if "/gateway/list" not in page.url:
+                return "lost"
+            return "clicked"
         except Exception:
-            return False
+            return "lost"
 
     def _collect_current_page_details(self, page: Any, spec: SubtypeSpec) -> None:
         """逐条点击当前列表页上的公告以采集详情与关联公告（实测详情页不触发验证码）。"""

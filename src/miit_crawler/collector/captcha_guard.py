@@ -30,18 +30,26 @@ class CaptchaGuard:
     def mark_captcha_requested(self) -> None:
         self.captcha_triggered_flag = True
 
-    def is_captcha_visible(self, page: Page) -> bool:
+    def _probe_captcha(self, page: Page) -> bool | None:
+        """探测滑块弹窗可见性；若页面正在刷新/重建上下文返回 None，避免误判弹窗已关闭。"""
+        if page.is_closed():
+            return False
         try:
-            # 仅做只读可见性检测，不点击、不拖动、不修改任何验证码 DOM
             locator = page.locator(f"text={CAPTCHA_MODAL_TEXT}").first
             return locator.is_visible(timeout=120)
-        except Exception:
+        except Exception as exc:
+            msg = str(exc).lower()
+            if any(k in msg for k in ("execution context", "navigation", "destroyed", "detached")):
+                return None
             return False
+
+    def is_captcha_visible(self, page: Page) -> bool:
+        return self._probe_captcha(page) is True
 
     def wait_for_human(self, page: Page, context_label: str = "") -> bool:
         """如果当前存在滑块验证码弹窗，暂停并提示用户手动滑块，直至验证完成。
 
-        返回 True 表示本次确实经历并完成了人工验证；False 表示未出现验证码。
+        返回 True 表示本次确实经历并完成了人工验证；False 表示未出现验证码或页面被刷新离开。
         """
         # 给前端留极短暂渲染窗口，确认刚触发的 slideCaptcha 是否已弹出模态框
         if self.captcha_triggered_flag and not self.is_captcha_visible(page):
@@ -76,8 +84,22 @@ class CaptchaGuard:
 
         deadline = time.monotonic() + self.rate_limit.captcha_wait_timeout
         while time.monotonic() < deadline:
-            if not self.is_captcha_visible(page):
+            if page.is_closed():
                 self.captcha_triggered_flag = False
+                return False
+            visible = self._probe_captcha(page)
+            if visible is None:
+                # 页面正处于刷新重载中，等待上下文稳定后再判断
+                time.sleep(0.4)
+                continue
+            if not visible:
+                self.captcha_triggered_flag = False
+                # 若刷新把页面踢回首页 #/gateway，立刻交由外层自愈逻辑恢复
+                try:
+                    if "/gateway/list" not in page.url:
+                        return False
+                except Exception:
+                    return False
                 # 极短缓冲，随后由事件驱动的 _wait_for_list_loaded 精确等待接口落地
                 time.sleep(0.15)
                 if self.status_callback is not None:
