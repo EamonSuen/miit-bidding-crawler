@@ -1,0 +1,974 @@
+"""Playwright 有头浏览器采集器：支持 watch / assist / details 三种合规采集模式。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from miit_crawler.config import AppConfig, SubtypeSpec
+from miit_crawler.models import RawDetailRecord, utc_now_iso
+from miit_crawler.storage import RawStore, StateDB
+from miit_crawler.storage.state_db import compute_filter_hash
+
+from .captcha_guard import CaptchaGuard
+from .response_router import ParsedResponse, ResponseRouter, _normalize_short_date
+
+logger = logging.getLogger(__name__)
+
+
+class BrowserCollector:
+    """工信部通信招标投标平台人机协同采集器。
+
+    所有涉及人机验证码的环节均由用户在可见浏览器中手动完成，本采集器仅负责：
+    1. 被动监听同源 JSON 响应并无损落盘；
+    2. 在用户完成列表页验证后，礼貌地自动采集当前页详情与关联公告；
+    3. 记录 SQLite 断点状态，支持随时 Ctrl+C 中断与下次续采。
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        console: Console | None = None,
+        browser_channel: str = "chrome",
+        profile_name: str = "default",
+        window_position: tuple[int, int] | None = None,
+        window_size: tuple[int, int] = (960, 820),
+    ) -> None:
+        self.config = config
+        self.config.ensure_dirs()
+        self.console = console or Console()
+        self.browser_channel = browser_channel
+        self.profile_name = profile_name.strip() or "default"
+        self.window_position = window_position
+        self.window_size = window_size
+        self.raw_store = RawStore(config.raw_dir)
+        self.state_db = StateDB(config.state_db_path)
+        self.router = ResponseRouter(config)
+        self.captcha_guard = CaptchaGuard(config.rate_limit, console=self.console)
+
+        # 运行期上下文（由 UI 导航或 DOM 检测更新）
+        self.active_category: str = ""
+        self.active_subtype: str = ""
+        self.current_filter_hash: str = "default"
+        self.last_list_event: ParsedResponse | None = None
+        self.last_detail_record: RawDetailRecord | None = None
+        self.last_detail_path: Path | None = None
+        self.last_related_items: list[dict[str, Any]] = []
+        self.pending_click_title: str = ""
+        self.pending_click_date: str = ""
+
+        # 本次会话统计
+        self.session_stats = {
+            "list_pages": 0,
+            "new_items": 0,
+            "details_saved": 0,
+            "related_saved": 0,
+            "captchas_waited": 0,
+        }
+
+    def close(self) -> None:
+        self.state_db.close()
+
+    def __enter__(self) -> BrowserCollector:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # 浏览器启动与被动响应监听
+    # ------------------------------------------------------------------
+    def _launch_context(self, playwright: Any) -> Any:
+        profile_dir = (
+            self.config.browser_profile_dir
+            if self.profile_name == "default"
+            else (self.config.browser_profile_dir / self.profile_name)
+        )
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        win_w, win_h = self.window_size
+        chrome_args = [f"--window-size={win_w},{win_h}"]
+        if self.window_position is not None:
+            pos_x, pos_y = self.window_position
+            chrome_args.append(f"--window-position={pos_x},{pos_y}")
+
+        launch_kwargs: dict[str, Any] = {
+            "user_data_dir": str(profile_dir),
+            "headless": False,
+            "viewport": {"width": max(860, win_w - 20), "height": max(680, win_h - 100)},
+            "locale": "zh-CN",
+            "args": chrome_args,
+        }
+        if self.browser_channel and self.browser_channel != "chromium":
+            try:
+                return playwright.chromium.launch_persistent_context(
+                    channel=self.browser_channel, **launch_kwargs
+                )
+            except Exception as exc:
+                self.console.print(
+                    f"[yellow]无法使用通道 '{self.browser_channel}' ({exc})，回退到内置 Chromium。[/yellow]"
+                )
+        return playwright.chromium.launch_persistent_context(**launch_kwargs)
+
+    def _attach_response_listener(self, page: Any) -> None:
+        def on_response(response: Any) -> None:
+            url = response.url
+            if self.config.base_url not in url:
+                return
+            if response.status != 200:
+                return
+
+            content_type = (response.headers.get("content-type") or "").lower()
+            if "json" not in content_type and "text/plain" not in content_type:
+                return
+
+            try:
+                payload = response.json()
+            except Exception:
+                return
+
+            request_body: Any = None
+            try:
+                post_data = response.request.post_data
+                if post_data:
+                    try:
+                        request_body = json.loads(post_data)
+                    except json.JSONDecodeError:
+                        request_body = post_data
+            except Exception:
+                request_body = None
+
+            parsed = self.router.classify_and_parse(
+                url=url,
+                payload=payload,
+                request_body=request_body,
+                active_category=self.active_category,
+                active_subtype=self.active_subtype,
+                active_page_url=page.url,
+                fallback_title=self.pending_click_title,
+                fallback_publish_date=self.pending_click_date,
+            )
+            # 在门户首页 (#/gateway) 的预览列表不写入正式分页断点
+            if parsed.kind == "list" and "/gateway/list" not in page.url:
+                return
+            self._handle_parsed_response(parsed, request_body=request_body)
+
+        page.on("response", on_response)
+
+    def _handle_parsed_response(
+        self, parsed: ParsedResponse, *, request_body: Any = None
+    ) -> None:
+        if parsed.kind == "captcha":
+            self.captcha_guard.mark_captcha_requested()
+            return
+
+        if parsed.kind == "dictionary":
+            self.raw_store.save_dictionary(
+                parsed.dictionary_name, parsed.url, parsed.raw_payload
+            )
+            return
+
+        if parsed.kind == "list":
+            self.last_list_event = parsed
+            self.raw_store.append_list_page(
+                category=parsed.category,
+                subtype=parsed.subtype,
+                request_url=parsed.url,
+                request_body=request_body,
+                page_num=parsed.page_num,
+                total_count=parsed.total_count,
+                total_pages=parsed.total_pages,
+                response_json=parsed.raw_payload,
+            )
+            new_cnt, _ = self.state_db.upsert_list_items(parsed.list_items)
+            if parsed.page_num is not None:
+                self.state_db.record_list_page(
+                    category=parsed.category,
+                    subtype=parsed.subtype,
+                    page_num=parsed.page_num,
+                    total_count=parsed.total_count,
+                    total_pages=parsed.total_pages,
+                    item_count=len(parsed.list_items),
+                    request_url=parsed.url,
+                    request_body=request_body,
+                    filter_hash=self.current_filter_hash,
+                )
+            if parsed.subtype and parsed.subtype != "unknown":
+                self.state_db.record_learned_endpoint(
+                    subtype=parsed.subtype,
+                    list_endpoint=parsed.url,
+                    sample_request_json=request_body,
+                )
+            self.session_stats["list_pages"] += 1
+            self.session_stats["new_items"] += new_cnt
+            self.console.print(
+                f"[cyan][列表入库][/cyan] {parsed.category}/{parsed.subtype} "
+                f"第 {parsed.page_num or '?'} 页 | 本页 {len(parsed.list_items)} 条"
+                f"（新增 {new_cnt} 条）| 远端总数 {parsed.total_count or '?'}"
+            )
+            return
+
+        if parsed.kind == "detail" and parsed.detail_record is not None:
+            rec = parsed.detail_record
+            # 从状态库补齐标题和发布日期（如详情接口不返回 title/publishDate）
+            meta = self.state_db.get_announcement_meta(rec.uuid)
+            if meta:
+                if not rec.title:
+                    rec.title = str(meta.get("title") or "")
+                if not rec.publish_date:
+                    rec.publish_date = _normalize_short_date(str(meta.get("publish_date") or ""))
+                if rec.category == "unknown" and meta.get("category"):
+                    rec.category = str(meta["category"])
+                if rec.subtype == "unknown" and meta.get("subtype"):
+                    rec.subtype = str(meta["subtype"])
+
+            saved_path = self.raw_store.save_detail(rec)
+            self.last_detail_record = rec
+            self.last_detail_path = saved_path
+            self.state_db.mark_detail_fetched(
+                uuid=rec.uuid,
+                category=rec.category,
+                subtype=rec.subtype,
+                detail_file_path=str(saved_path.relative_to(self.config.root_dir)),
+                title=rec.title,
+                publish_date=rec.publish_date,
+                bid_id=rec.bid_id,
+                bid_package_id=rec.bid_package_id,
+                detail_endpoint=rec.source_url.split("?", 1)[0],
+            )
+            if rec.subtype and rec.subtype != "unknown":
+                self.state_db.record_learned_endpoint(
+                    subtype=rec.subtype,
+                    detail_endpoint=rec.source_url.split("?", 1)[0],
+                )
+            self.session_stats["details_saved"] += 1
+            short_title = (rec.title or rec.uuid)[:48]
+            self.console.print(
+                f"[green][详情入库][/green] {rec.subtype} | {rec.publish_date or '----'} | {short_title}"
+            )
+            return
+
+        if parsed.kind == "related" and parsed.related_items:
+            self.last_related_items.extend(parsed.related_items)
+            if self.last_detail_record is not None:
+                added = self.state_db.upsert_related_links(
+                    self.last_detail_record.uuid, parsed.related_items
+                )
+                self.last_detail_record.related_announcements.extend(parsed.related_items)
+                self.raw_store.save_detail(self.last_detail_record)
+                self.session_stats["related_saved"] += added
+
+    # ------------------------------------------------------------------
+    # 模式 1：watch（被动监听模式）
+    # ------------------------------------------------------------------
+    def run_watch(self) -> None:
+        """打开真实浏览器，被动捕获用户浏览、翻页和点击的所有列表/详情响应。"""
+        from playwright.sync_api import sync_playwright
+
+        self.console.print(
+            Panel(
+                "已启动 [bold]被动监听采集模式 (watch)[/bold]。\n"
+                "1. 请在弹出的浏览器中自由点击「中标候选人公示/中标结果公示/中标业绩公示」或「招标公告」等栏目；\n"
+                "2. 遇到滑块验证时直接手动完成，翻页与点击详情都会被自动无损落盘至 data/raw/ 与 SQLite；\n"
+                "3. 随时在终端按 [bold]Ctrl+C[/bold] 或关闭浏览器即可安全退出并保留断点。",
+                title="MIIT 招投标平台被动监听采集",
+                border_style="blue",
+            )
+        )
+
+        with sync_playwright() as pw:
+            context = self._launch_context(pw)
+            page = context.pages[0] if context.pages else context.new_page()
+            self._attach_response_listener(page)
+            page.goto(self.config.list_url, wait_until="domcontentloaded", timeout=60_000)
+
+            try:
+                while not page.is_closed():
+                    self._sync_active_ui_context(page)
+                    time.sleep(0.8)
+            except KeyboardInterrupt:
+                self.console.print("\n[yellow]收到中断信号，正在安全收尾...[/yellow]")
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+        self._print_session_summary()
+
+    # ------------------------------------------------------------------
+    # 模式 2：assist（半自动引导采集模式）
+    # ------------------------------------------------------------------
+    def run_assist(
+        self,
+        *,
+        target: str = "award",
+        start_date: str = "",
+        end_date: str = "",
+        start_page: int = 1,
+        max_pages: int = 20,
+        resume: bool = True,
+        fetch_details: bool = True,
+        all_validity: bool = False,
+    ) -> None:
+        """引导打开目标栏目，遇滑块自动暂停等人工验证，每页加载后自动采集详情。"""
+        from playwright.sync_api import sync_playwright
+
+        specs = self.config.list_target_subtypes(target)
+        filters = {
+            "start_date": start_date,
+            "end_date": end_date,
+            "all_validity": all_validity,
+        }
+        self.current_filter_hash = compute_filter_hash(filters)
+
+        pages_label = "不限（采至末页）" if max_pages <= 0 else str(max_pages)
+        self.console.print(
+            Panel(
+                f"窗口标识：[bold]{self.profile_name}[/bold] | 采集目标：[bold]{target}[/bold] -> "
+                f"{', '.join(s.label for s in specs)}\n"
+                f"时间范围：{start_date or '不限'} ~ {end_date or '不限'} | "
+                f"每子栏目最多页数：{pages_label} | 自动采集本页详情：{'是' if fetch_details else '否'}\n"
+                "合规说明：每次切换栏目或翻页触发滑块验证码时，脚本都会自动暂停等待您手动完成。",
+                title=f"MIIT 招投标平台人机协同采集 [{self.profile_name}]",
+                border_style="green",
+            )
+        )
+
+        with sync_playwright() as pw:
+            context = self._launch_context(pw)
+            page = context.pages[0] if context.pages else context.new_page()
+            self._attach_response_listener(page)
+
+            try:
+                first_cat = specs[0].category if specs else "award"
+                self._open_list_gateway(page, preferred_category=first_cat)
+                for spec in specs:
+                    self._collect_subtype(
+                        page,
+                        spec,
+                        start_date=start_date,
+                        end_date=end_date,
+                        start_page=start_page,
+                        max_pages=max_pages,
+                        resume=resume,
+                        fetch_details=fetch_details,
+                        all_validity=all_validity,
+                    )
+            except KeyboardInterrupt:
+                self.console.print("\n[yellow]收到中断信号，已保存当前断点，下次可继续采。[/yellow]")
+            except Exception as exc:
+                if "closed" in str(exc).lower() or page.is_closed():
+                    self.console.print(
+                        f"\n[yellow][{self.profile_name}] 检测到浏览器窗口已关闭，已安全保存当前断点。[/yellow]"
+                    )
+                else:
+                    raise
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+        self._print_session_summary()
+
+    # ------------------------------------------------------------------
+    # 模式 3：details（详情补采模式）
+    # ------------------------------------------------------------------
+    def run_details_backfill(
+        self,
+        *,
+        target: str = "award",
+        limit: int = 200,
+    ) -> None:
+        """对状态库中已有 UUID 但未抓详情的记录进行礼貌补采（遇异常/验证码立即停止）。"""
+        from playwright.sync_api import sync_playwright
+
+        specs = self.config.list_target_subtypes(target)
+        pending: list[dict[str, Any]] = []
+        for spec in specs:
+            remaining = max(0, limit - len(pending)) if limit > 0 else None
+            if remaining == 0:
+                break
+            rows = self.state_db.get_pending_details(
+                category=spec.category, subtype=spec.key, limit=remaining
+            )
+            pending.extend(rows)
+
+        if not pending:
+            self.console.print("[green]没有待补采的公告详情记录。[/green]")
+            return
+
+        self.console.print(
+            f"[cyan]准备补采 {len(pending)} 条公告详情（礼貌间隔 "
+            f"{self.config.rate_limit.detail_delay_min}~{self.config.rate_limit.detail_delay_max}s）。[/cyan]"
+        )
+
+        with sync_playwright() as pw:
+            context = self._launch_context(pw)
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(self.config.gateway_url, wait_until="domcontentloaded", timeout=60_000)
+            time.sleep(1.5)
+
+            fetched_count = 0
+            try:
+                for row in pending:
+                    subtype = row["subtype"]
+                    endpoint = self._resolve_detail_endpoint(subtype)
+                    if not endpoint:
+                        self.console.print(
+                            f"[yellow]跳过 {subtype}（尚未学习到该子栏目的详情接口，"
+                            "请先用 watch/assist 模式点开至少一条该子栏目详情页）。[/yellow]"
+                        )
+                        continue
+
+                    uuid = row["uuid"]
+                    req_url = (
+                        f"{endpoint}&uuid={uuid}"
+                        if "?" in endpoint
+                        else f"{endpoint}?uuid={uuid}"
+                    )
+                    result = page.evaluate(
+                        """async (url) => {
+                            const resp = await fetch(url, { credentials: 'include' });
+                            const text = await resp.text();
+                            return { status: resp.status, text };
+                        }""",
+                        req_url,
+                    )
+                    if result["status"] != 200:
+                        if (
+                            result["status"] == 500
+                            and "StreamConstraintsException" in (result.get("text") or "")
+                        ):
+                            self.console.print(
+                                f"[yellow]跳过异常超长公告 UUID={uuid}（服务端 5MB JSON 上限报错）。[/yellow]"
+                            )
+                            continue
+                        self.console.print(
+                            f"[red]接口返回 HTTP {result['status']}，已立即停止补采以遵守站点限制。[/red]"
+                        )
+                        break
+
+                    try:
+                        payload = json.loads(result["text"])
+                    except json.JSONDecodeError:
+                        self.console.print("[red]响应非 JSON（可能触发验证或限流），已立即停止。[/red]")
+                        break
+
+                    if not isinstance(payload, dict) or payload.get("code") != 0:
+                        self.console.print(
+                            f"[red]接口返回非成功状态（code={payload.get('code') if isinstance(payload, dict) else '?'}），"
+                            "已立即停止补采。[/red]"
+                        )
+                        break
+
+                    self.active_category = row["category"]
+                    self.active_subtype = subtype
+                    self.pending_click_title = row.get("title") or ""
+                    self.pending_click_date = row.get("publish_date") or ""
+                    parsed = self.router.classify_and_parse(
+                        url=req_url,
+                        payload=payload,
+                        active_category=row["category"],
+                        active_subtype=subtype,
+                        active_page_url=page.url,
+                        fallback_title=self.pending_click_title,
+                        fallback_publish_date=self.pending_click_date,
+                    )
+                    if parsed.kind == "detail":
+                        self._handle_parsed_response(parsed)
+                        fetched_count += 1
+                    else:
+                        self.console.print(
+                            f"[yellow]UUID={uuid} 返回结构未识别为详情，已跳过。[/yellow]"
+                        )
+
+                    self._polite_sleep(
+                        self.config.rate_limit.detail_delay_min,
+                        self.config.rate_limit.detail_delay_max,
+                    )
+            except KeyboardInterrupt:
+                self.console.print("\n[yellow]收到中断信号，已保存当前补采进度。[/yellow]")
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
+        self.console.print(f"[green]本次补采完成：成功保存 {fetched_count} 条详情。[/green]")
+
+    # ------------------------------------------------------------------
+    # 内部导航与页面采集细节
+    # ------------------------------------------------------------------
+    def _open_list_gateway(self, page: Any, preferred_category: str = "award") -> None:
+        page.goto(self.config.gateway_url, wait_until="domcontentloaded", timeout=60_000)
+        # 等待首页渲染出“更多>>”入口（最多 10 秒）
+        try:
+            page.locator("text=更多>>").first.wait_for(state="visible", timeout=10_000)
+        except Exception:
+            time.sleep(2.5)
+
+        clicked = False
+        if preferred_category == "award":
+            try:
+                award_more = page.evaluate(
+                    """() => {
+                        const allMore = Array.from(document.querySelectorAll('a, span, button, div')).filter(
+                            el => el.children.length === 0 && (el.innerText || '').trim().includes('更多')
+                        );
+                        for (const m of allMore) {
+                            let p = m.parentElement;
+                            for (let d = 0; d < 4 && p; d++) {
+                                const txt = (p.innerText || '').replace(/\\s+/g, '');
+                                if (txt.includes('中标') && !txt.includes('招标公告')) {
+                                    m.click();
+                                    return true;
+                                }
+                                p = p.parentElement;
+                            }
+                        }
+                        return false;
+                    }"""
+                )
+                clicked = bool(award_more)
+            except Exception:
+                clicked = False
+
+        if not clicked:
+            more_link = page.locator("text=更多>>").first
+            try:
+                if more_link.is_visible(timeout=5_000):
+                    more_link.click()
+                    clicked = True
+            except Exception:
+                pass
+
+        if not clicked and "/gateway/list" not in page.url:
+            page.goto(self.config.list_url, wait_until="domcontentloaded", timeout=60_000)
+
+        # 冷启动时等待最多 10 秒，直到验证码弹窗或列表数据出现，避免抢跑判空
+        ready_deadline = time.monotonic() + 10.0
+        while time.monotonic() < ready_deadline:
+            if self.captcha_guard.is_captcha_visible(page) or self.captcha_guard.captcha_triggered_flag:
+                break
+            if self.session_stats["list_pages"] > 0:
+                break
+            time.sleep(0.35)
+
+        if self.captcha_guard.wait_for_human(page, f"[{self.profile_name}] 首次进入公告列表页"):
+            self.session_stats["captchas_waited"] += 1
+        time.sleep(1.0)
+
+    def _click_sidebar_category(self, page: Any, category: str) -> bool:
+        """忽略换行与空白，精准点击左侧主栏目菜单项。"""
+        keywords = (
+            ["中标候选人公示", "中标结果公示"]
+            if category == "award"
+            else ["招标公告", "资格预审公告"]
+        )
+        try:
+            return bool(
+                page.evaluate(
+                    """(kws) => {
+                        const els = Array.from(document.querySelectorAll('li, div, a, span'));
+                        let best = null;
+                        let bestLen = Infinity;
+                        for (const el of els) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width <= 0 || rect.height <= 0 || rect.left > 450) continue;
+                            const txt = (el.innerText || '').replace(/\\s+/g, '');
+                            if (kws.every(k => txt.includes(k)) && txt.length < bestLen) {
+                                best = el;
+                                bestLen = txt.length;
+                            }
+                        }
+                        if (best) {
+                            best.click();
+                            return true;
+                        }
+                        return false;
+                    }""",
+                    keywords,
+                )
+            )
+        except Exception:
+            return False
+
+    def _is_text_currently_visible(self, page: Any, text: str) -> bool:
+        try:
+            # 使用 exact=True 仅匹配顶部独立子标签，避免误匹配左侧主栏目组合文案
+            return page.get_by_text(text, exact=True).first.is_visible(timeout=800)
+        except Exception:
+            return False
+
+    def _is_subtab_active(self, page: Any, label: str) -> bool:
+        try:
+            return bool(
+                page.evaluate(
+                    """(targetLabel) => {
+                        const candidates = Array.from(document.querySelectorAll('button, div, span, li, a'))
+                            .filter(el => (el.innerText || '').trim() === targetLabel);
+                        for (const el of candidates) {
+                            const cls = (el.className || '').toString().toLowerCase();
+                            const bg = window.getComputedStyle(el).backgroundColor || '';
+                            if (cls.includes('active') || cls.includes('primary') || cls.includes('checked')) {
+                                return true;
+                            }
+                            // 蓝色高亮激活胶囊按钮（rgb 中 B 分量显著高于 R）
+                            const m = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+                            if (m && Number(m[3]) > 160 && Number(m[1]) < 100) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }""",
+                    label,
+                )
+            )
+        except Exception:
+            return False
+
+    def _wait_for_list_loaded(self, page: Any, prev_list_pages: int, timeout_s: float = 8.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self.session_stats["list_pages"] > prev_list_pages:
+                time.sleep(0.5)
+                return
+            time.sleep(0.3)
+
+    def _collect_subtype(
+        self,
+        page: Any,
+        spec: SubtypeSpec,
+        *,
+        start_date: str,
+        end_date: str,
+        start_page: int,
+        max_pages: int,
+        resume: bool,
+        fetch_details: bool,
+        all_validity: bool,
+    ) -> None:
+        self.active_category = spec.category
+        self.active_subtype = spec.key
+        self.console.print(
+            f"\n[bold magenta]=== 开始采集：{spec.category} / {spec.label} ===[/bold magenta]"
+        )
+
+        # 先在进入本次会话切换前读取已有断点页，避免把刚加载的第 1 页误判为“已完成并跳过”
+        prior_last_done = (
+            self.state_db.get_last_captured_page(
+                spec.category, spec.key, self.current_filter_hash
+            )
+            if (resume and start_page == 1)
+            else 0
+        )
+
+        # 1. 仅当当前未处于该主栏目时才点击左侧主栏目（忽略换行精准点击）
+        if not self._is_text_currently_visible(page, spec.label):
+            prev_pages = self.session_stats["list_pages"]
+            if self._click_sidebar_category(page, spec.category):
+                # 等待滑块弹窗或列表加载
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    if self.captcha_guard.is_captcha_visible(page) or self.session_stats["list_pages"] > prev_pages:
+                        break
+                    time.sleep(0.3)
+                if self.captcha_guard.wait_for_human(
+                    page, f"[{self.profile_name}] 切换主栏目：{spec.sidebar_label}"
+                ):
+                    self.session_stats["captchas_waited"] += 1
+                self._wait_for_list_loaded(page, prev_pages)
+
+        # 2. 仅当目标子标签尚未高亮激活时才点击切换子标签（exact=True 防误点左侧栏）
+        if not self._is_subtab_active(page, spec.label):
+            prev_pages = self.session_stats["list_pages"]
+            subtab = page.get_by_text(spec.label, exact=True).first
+            if subtab.is_visible(timeout=5_000):
+                subtab.click()
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    if self.captcha_guard.is_captcha_visible(page) or self.session_stats["list_pages"] > prev_pages:
+                        break
+                    time.sleep(0.3)
+                if self.captcha_guard.wait_for_human(page, f"[{self.profile_name}] 切换子标签：{spec.label}"):
+                    self.session_stats["captchas_waited"] += 1
+                self._wait_for_list_loaded(page, prev_pages)
+
+        # 3. 仅在用户显式指定筛选条件时才点“查询”，避免无意义的二次验证码
+        self._apply_filters(
+            page,
+            start_date=start_date,
+            end_date=end_date,
+            all_validity=all_validity,
+            label=spec.label,
+        )
+
+        # 4. 计算起始页（支持断点续采）
+        effective_start = start_page
+        if resume and start_page == 1 and prior_last_done >= 1:
+            effective_start = prior_last_done + 1
+            self.console.print(
+                f"[cyan][{self.profile_name}] 检测到断点记录（上次已采至第 {prior_last_done} 页），将跳至第 {effective_start} 页继续。[/cyan]"
+            )
+
+        if effective_start > 1:
+            self._jump_to_page(page, effective_start, spec.label)
+
+        # 5. 逐页采集（max_pages <= 0 表示全量采至最后一页）
+        pages_processed = 0
+        current_page = effective_start
+        while max_pages <= 0 or pages_processed < max_pages:
+            if page.is_closed():
+                break
+            if self.captcha_guard.wait_for_human(
+                page, f"[{self.profile_name}] {spec.label} 第 {current_page} 页"
+            ):
+                self.session_stats["captchas_waited"] += 1
+
+            # 若列表尚未渲染出条目，最多再等 6 秒避免过早判空或误判末页
+            if not (self.last_list_event and self.last_list_event.list_items):
+                self._wait_for_list_loaded(page, self.session_stats["list_pages"] - 1, timeout_s=6.0)
+
+            time.sleep(1.0)
+            if fetch_details:
+                self._collect_current_page_details(page, spec)
+
+            pages_processed += 1
+            if max_pages > 0 and pages_processed >= max_pages:
+                break
+
+            if page.is_closed():
+                break
+
+            # 若列表仍是空页且可能刚取消验证，不再误判“已到达最后一页”
+            if not (self.last_list_event and self.last_list_event.list_items):
+                self.console.print(
+                    f"[yellow][{self.profile_name}] {spec.label} 当前页未检测到列表数据（可能未完成验证），暂停本子栏目。[/yellow]"
+                )
+                break
+
+            prev_pages = self.session_stats["list_pages"]
+            if not self._click_next_page(page, current_page + 1, spec.label):
+                self.console.print(
+                    f"[green][{self.profile_name}] {spec.label} 已到达最后一页，本子栏目采集结束。[/green]"
+                )
+                break
+            self._wait_for_list_loaded(page, prev_pages)
+
+            current_page += 1
+            self._polite_sleep(
+                self.config.rate_limit.page_delay_min,
+                self.config.rate_limit.page_delay_max,
+            )
+
+    def _apply_filters(
+        self,
+        page: Any,
+        *,
+        start_date: str,
+        end_date: str,
+        all_validity: bool,
+        label: str,
+    ) -> None:
+        need_query = False
+        if all_validity:
+            all_radio = page.locator("label.el-radio:has-text('全部')").first
+            try:
+                if all_radio.is_visible(timeout=1_500):
+                    all_radio.click()
+                    need_query = True
+            except Exception:
+                pass
+
+        if start_date and end_date:
+            try:
+                start_input = page.locator("input[placeholder='开始日期']").first
+                end_input = page.locator("input[placeholder='结束日期']").first
+                if start_input.is_visible(timeout=1_500) and end_input.is_visible(timeout=1_500):
+                    start_input.fill(start_date)
+                    end_input.fill(end_date)
+                    need_query = True
+            except Exception:
+                logger.warning("未能自动填入发布日期筛选，请在浏览器中手动设置。")
+
+        if need_query:
+            query_btn = page.locator("button:has-text('查询')").first
+            try:
+                if query_btn.is_visible(timeout=1_500):
+                    query_btn.click()
+                    time.sleep(1.0)
+                    if self.captcha_guard.wait_for_human(page, f"{label} 条件查询"):
+                        self.session_stats["captchas_waited"] += 1
+            except Exception:
+                pass
+
+    def _jump_to_page(self, page: Any, target_page: int, label: str) -> None:
+        try:
+            jump_input = page.locator(".el-pagination__editor input").first
+            if jump_input.is_visible(timeout=3_000):
+                jump_input.fill(str(target_page))
+                jump_input.press("Enter")
+                time.sleep(1.0)
+                if self.captcha_guard.wait_for_human(page, f"{label} 跳转至第 {target_page} 页"):
+                    self.session_stats["captchas_waited"] += 1
+        except Exception as exc:
+            self.console.print(f"[yellow]自动跳页失败 ({exc})，请直接在浏览器翻到目标页。[/yellow]")
+
+    def _click_next_page(self, page: Any, next_page_num: int, label: str) -> bool:
+        next_btn = page.locator("button.btn-next").first
+        try:
+            if not next_btn.is_visible(timeout=3_000):
+                return False
+            if next_btn.is_disabled():
+                return False
+            next_btn.click()
+            time.sleep(1.0)
+            if self.captcha_guard.wait_for_human(page, f"{label} 翻至第 {next_page_num} 页"):
+                self.session_stats["captchas_waited"] += 1
+            return True
+        except Exception:
+            return False
+
+    def _collect_current_page_details(self, page: Any, spec: SubtypeSpec) -> None:
+        """逐条点击当前列表页上的公告以采集详情与关联公告（实测详情页不触发验证码）。"""
+        # 优先根据最近捕获的列表项判断哪些 UUID 尚未拉取详情
+        current_items = (
+            list(self.last_list_event.list_items)
+            if self.last_list_event and self.last_list_event.list_items
+            else []
+        )
+
+        # 查找页面中的公告条目行（兼容 ul/li 或 div 列表结构）
+        row_count = len(current_items) if current_items else self.config.page_size
+        for idx in range(row_count):
+            expected_item = current_items[idx] if idx < len(current_items) else None
+            if expected_item and self.state_db.is_detail_fetched(expected_item.uuid):
+                continue
+
+            row_locator = self._locate_list_row(page, expected_item.title if expected_item else "", idx)
+            if row_locator is None:
+                continue
+
+            self.pending_click_title = expected_item.title if expected_item else ""
+            self.pending_click_date = expected_item.publish_date if expected_item else ""
+            self.last_detail_record = None
+            self.last_related_items = []
+
+            try:
+                row_locator.click(timeout=5_000)
+                # 等待详情接口响应或页面跳转完成（最多 6 秒）
+                wait_deadline = time.monotonic() + 6.0
+                while time.monotonic() < wait_deadline:
+                    if self.last_detail_record is not None:
+                        # 给关联公告接口留少量落盘时间
+                        time.sleep(0.8)
+                        break
+                    if self.captcha_guard.is_captcha_visible(page):
+                        break
+                    time.sleep(0.25)
+
+                if self.captcha_guard.wait_for_human(page, f"打开详情：{self.pending_click_title[:30]}"):
+                    self.session_stats["captchas_waited"] += 1
+
+                # 兜底补充 DOM 渲染后的正文 HTML（防止某些子类型接口字段不同）
+                if self.last_detail_record is not None:
+                    try:
+                        article_html = page.locator("article").first.inner_html(timeout=1_500)
+                        if article_html and not self.last_detail_record.html_content:
+                            self.last_detail_record.dom_fallback_html = article_html
+                            self.raw_store.save_detail(self.last_detail_record)
+                    except Exception:
+                        pass
+
+                # 返回列表页（实测 go_back 返回列表页不触发验证码）
+                if "/gateway/list" not in page.url:
+                    page.go_back(wait_until="domcontentloaded", timeout=15_000)
+                    time.sleep(1.2)
+            except Exception as exc:
+                logger.warning("采集第 %d 条详情时出错：%s", idx + 1, exc)
+                if "/gateway/list" not in page.url:
+                    try:
+                        page.go_back(wait_until="domcontentloaded", timeout=10_000)
+                    except Exception:
+                        pass
+
+            self._polite_sleep(
+                self.config.rate_limit.detail_delay_min,
+                self.config.rate_limit.detail_delay_max,
+            )
+
+    def _locate_list_row(self, page: Any, title: str, index: int) -> Any | None:
+        if title:
+            for length in (34, 22, 14):
+                prefix = title[:length].strip()
+                if not prefix:
+                    continue
+                candidate = page.locator(f"text={prefix}").first
+                try:
+                    if candidate.is_visible(timeout=1_500):
+                        return candidate
+                except Exception:
+                    continue
+        # 兜底按列表项序号定位（匹配含日期的条目容器）
+        rows = page.locator(".list-content li, .el-table__row, .gateway-list li")
+        try:
+            if rows.count() > index:
+                return rows.nth(index)
+        except Exception:
+            pass
+        return None
+
+    def _sync_active_ui_context(self, page: Any) -> None:
+        """在 watch 模式下尽量从当前 DOM 激活按钮识别所在子栏目。"""
+        try:
+            active_text = page.evaluate(
+                """() => {
+                    const activeEls = document.querySelectorAll(
+                        '.is-active, .active, [class*="active"]'
+                    );
+                    return Array.from(activeEls)
+                        .map(el => (el.innerText || '').trim())
+                        .filter(Boolean)
+                        .join(' | ');
+                }"""
+            )
+            if active_text:
+                spec = self.config.resolve_subtype_by_label(active_text)
+                if spec is not None:
+                    self.active_category = spec.category
+                    self.active_subtype = spec.key
+        except Exception:
+            pass
+
+    def _resolve_detail_endpoint(self, subtype: str) -> str | None:
+        learned = self.state_db.get_learned_detail_endpoint(subtype)
+        if learned:
+            return learned
+        spec = self.config.subtypes.get(subtype)
+        if spec and spec.known_detail_endpoints:
+            path = spec.known_detail_endpoints[0]
+            return path if path.startswith("http") else f"{self.config.base_url}{path}"
+        return None
+
+    @staticmethod
+    def _polite_sleep(min_s: float, max_s: float) -> None:
+        time.sleep(random.uniform(min_s, max_s))
+
+    def _print_session_summary(self) -> None:
+        table = Table(title="本次采集会话汇总")
+        table.add_column("指标", style="cyan")
+        table.add_column("数量", justify="right", style="green")
+        table.add_row("捕获列表页数", str(self.session_stats["list_pages"]))
+        table.add_row("新增索引条数", str(self.session_stats["new_items"]))
+        table.add_row("保存详情条数", str(self.session_stats["details_saved"]))
+        table.add_row("关联公告条数", str(self.session_stats["related_saved"]))
+        table.add_row("人工验证次数", str(self.session_stats["captchas_waited"]))
+        self.console.print(table)

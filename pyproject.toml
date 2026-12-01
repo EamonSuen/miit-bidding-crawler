@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "miit-bidding-crawler"
+version = "0.1.0"
+description = "工信部通信工程建设项目招标投标管理信息平台人机协同公告采集与结构化清洗工具"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "playwright>=1.49.0",
+    "beautifulsoup4>=4.12.3",
+    "lxml>=5.3.0",
+    "pandas>=2.2.0",
+    "openpyxl>=3.1.5",
+    "pyarrow>=17.0.0",
+    "PyYAML>=6.0.2",
+    "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+miit-crawler = "miit_crawler.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/miit_crawler"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]

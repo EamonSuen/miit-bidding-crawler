@@ -1,0 +1,37 @@
+# Python & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Collected runtime data, browser profiles & logs (never push scraped data)
+data/raw/*
+!data/raw/.gitkeep
+data/state/*
+!data/state/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/browser_profile/
+logs/*
+!logs/.gitkeep
+
+# Defensive ignores for data artifacts anywhere in repo
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.csv
+*.parquet
+*.xlsx
+*.jsonl
+*.log
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/

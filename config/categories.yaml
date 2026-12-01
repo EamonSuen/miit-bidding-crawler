@@ -1,0 +1,87 @@
+# 工信部通信工程建设项目招标投标管理信息平台栏目与采集配置
+site:
+  base_url: "https://txzbgl.miit.gov.cn"
+  gateway_url: "https://txzbgl.miit.gov.cn/#/gateway"
+  list_url: "https://txzbgl.miit.gov.cn/#/gateway/list"
+  page_size: 15
+
+# 采集顺序：先中标信息 (award)，后招标信息 (bid)
+categories:
+  award:
+    name: "中标信息"
+    sidebar_label: "中标候选人公示/中标结果公示/中标业绩公示"
+    sidebar_keywords:
+      - "中标候选人公示"
+      - "中标结果公示"
+    priority: 1
+    subtypes:
+      candidate_publicity:
+        label: "中标候选人公示"
+        detail_route: "/gateway/candidatePublicityDetail"
+        known_detail_endpoints:
+          - "/zbtb/gateway/gatewayPublicity/bidPublicityInfo"
+      result_publicity:
+        label: "中标结果公示"
+        detail_route: "/gateway/resultPublicityDetail"
+        known_detail_endpoints:
+          - "/zbtb/gateway/gatewayPublicity/bidPublicityInfo"
+      performance_publicity:
+        label: "中标业绩公示"
+        detail_route: "/gateway/performancePublicityDetail"
+        known_detail_endpoints:
+          - "/zbtb/gateway/gatewayPublicity/bidPublicityInfo"
+
+  bid:
+    name: "招标信息"
+    sidebar_label: "招标公告/资格预审公告/招标终止公告"
+    sidebar_keywords:
+      - "招标公告"
+      - "资格预审公告"
+    priority: 2
+    subtypes:
+      bid_bulletin:
+        label: "招标公告"
+        detail_route: "/gateway/bidBulletinDetail"
+        known_detail_endpoints:
+          - "/zbtb/gateway/gatewayPublicity/bidBulletinInfo"
+      prequalification:
+        label: "资格预审公告"
+        detail_route: "/gateway/prequalificationDetail"
+        known_detail_endpoints:
+          - "/zbtb/gateway/gatewayPublicity/bidBulletinInfo"
+      termination:
+        label: "招标终止公告"
+        detail_route: "/gateway/terminationDetail"
+        known_detail_endpoints:
+          - "/zbtb/gateway/gatewayPublicity/bidBulletinInfo"
+
+# 已知辅助接口（用于自动分类与过滤，不混入公告主体）
+endpoints:
+  captcha:
+    - "/zbtb/captcha/slideCaptcha"
+  dictionaries:
+    - "/zbtb/gateway/gatewayExpert/getUserTypesList"
+    - "/zbtb/gateway/gatewayExpert/getAllListByParentCodeList"
+    - "/zbtb/gateway/gatewayExpert/getUnitRestricts"
+  related:
+    - "/zbtb/gateway/gatewayPublicity/getOtherPublicityInfo"
+    - "/zbtb/gateway/gatewayPublicity/getOtherBulletinInfo"
+  ignore:
+    - "/zbtb/gateway/gatewayPublicity/publicityScroll"
+    - "/zbtb/gateway/gatewayPublicity/publicityList"
+    - "/zbtb/gateway/gatewayPublicity/bidBulletinListDoor"
+    - "/zbtb/gateway/gatewayExpert/getExpertWarehousingList"
+
+# 合规采集节奏（单位：秒）
+rate_limit:
+  detail_delay_min: 1.2
+  detail_delay_max: 2.5
+  page_delay_min: 1.5
+  page_delay_max: 3.0
+  captcha_poll_interval: 1.0
+  captcha_wait_timeout: 3600
+
+# 导出文件作者元数据
+export:
+  author: "孙翊铭"
+  company: "孙翊铭"

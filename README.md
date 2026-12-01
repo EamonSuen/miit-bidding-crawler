@@ -1,0 +1,193 @@
+# 工信部通信工程建设项目招标投标管理信息平台采集与清洗工具
+
+面向 `https://txzbgl.miit.gov.cn/#/gateway/list` 的**人机协同采集 + 无损原始落盘 + 结构化清洗**项目。完整支持**中标信息**（中标候选人公示 / 中标结果公示 / 中标业绩公示）与**招标信息**（招标公告 / 资格预审公告 / 招标终止公告），输出包含**完整公告全文（`full_text`）**与精细拆解字段的结构化数据。
+
+> **合规与运行说明**：目标站点在进入栏目及列表翻页时会触发滑块拼图人机验证（`请拖动滑块完成拼图`）。本项目**不包含任何验证码识别、模拟拖动或绕过逻辑**，所有滑块验证均由用户在弹出的可见 Chrome 浏览器中手动完成。**实测站点不支持同 IP 多窗口并行验证，请始终使用单窗口运行**（推荐下方的「两步解耦工作流」，既无需干等详情，又零并发冲突）。
+
+---
+
+## 一、环境准备
+
+克隆仓库并进入项目目录：
+
+```bash
+git clone https://github.com/EamonSuen/miit-bidding-crawler.git
+cd miit-bidding-crawler
+```
+
+使用 `uv` 创建 Python 3.12 虚拟环境并安装依赖：
+
+```bash
+uv venv --python 3.12
+uv pip install --python .venv/bin/python -e ".[dev]"
+```
+
+> 默认复用本机已安装的 Google Chrome（`--channel chrome`）。如需使用 Playwright 内置 Chromium，可运行 `.venv/bin/playwright install chromium` 并在命令中追加 `--channel chromium`。
+
+---
+
+## 二、推荐运行流程（单窗口两步解耦：最省时间、最稳定）
+
+由于列表翻页需要手动滑块（约 6～10 秒/页），而详情页实测**不触发滑块**，最推荐拆成两步单窗口顺序执行：
+
+### 第 1 步：单窗口快速翻列表（`--list-only`，不干等详情）
+
+只开 **1 个** Chrome 窗口，您只负责划滑块，脚本每页 1 秒入库 15 条 UUID 后立刻翻下一页。按 `Ctrl+C` 可随时中断，SQLite 会自动记住断点页码，下次自动续采：
+
+```bash
+# 1) 优先采集【中标候选人公示】列表（自动从断点页继续；--max-pages 0 表示不限页数，也可改成 50 / 100 分批采）
+.venv/bin/miit-crawler assist --target candidate_publicity --list-only --max-pages 50
+
+# 2) 采集【中标结果公示】列表
+.venv/bin/miit-crawler assist --target result_publicity --list-only --max-pages 50
+
+# 3) 采集【中标业绩公示】列表
+.venv/bin/miit-crawler assist --target performance_publicity --list-only --max-pages 50
+
+# 4) 采集【招标公告】列表（或用 --target bid 顺序采招标公告 -> 资格预审 -> 招标终止）
+.venv/bin/miit-crawler assist --target bid_bulletin --list-only --max-pages 50
+```
+
+> 按时间范围分段采集示例（例如只采 2026 年）：
+> ```bash
+> .venv/bin/miit-crawler assist \
+>   --target candidate_publicity --list-only \
+>   --start-date 2026-01-01 --end-date 2026-12-31 --max-pages 0
+> ```
+
+### 第 2 步：关闭列表窗口后，后台无人值守补采全部全文（`details`）
+
+等第 1 步划完并退出后，运行 `details` 单独拉取所有已收集 UUID 的完整公告正文（以 1.2～2.5 秒/条的温和间隔自动拉取，**无需人工操作**；`--limit 0` 表示补齐当前全部待采记录）：
+
+```bash
+# 优先补齐全部【中标信息】详情全文
+.venv/bin/miit-crawler details --target award --limit 0
+
+# 再补齐全部【招标信息】详情全文
+.venv/bin/miit-crawler details --target bid --limit 0
+
+# 或一次性补齐全部中标 + 招标待采详情
+.venv/bin/miit-crawler details --target all --limit 0
+```
+
+### 第 3 步：一键结构化清洗并导出多格式数据集（`clean`）
+
+```bash
+# 清洗全部已采集公告并导出 SQLite / CSV / Parquet / Excel
+.venv/bin/miit-crawler clean
+
+# 仅清洗中标信息
+.venv/bin/miit-crawler clean --category award
+
+# 仅清洗招标信息
+.venv/bin/miit-crawler clean --category bid
+
+# 数据量很大（如超过数万条）时跳过 Excel 生成以提速
+.venv/bin/miit-crawler clean --no-xlsx
+```
+
+### 第 4 步：随时查看采集进度看板（`status`）
+
+```bash
+.venv/bin/miit-crawler status
+```
+
+---
+
+## 三、其他可用采集模式
+
+### 模式 A：单窗口「边翻页边点详情」（`assist` 默认模式）
+适合少量抽样（例如 5～20 页），每过一次滑块自动点击本页 15 条详情及关联公告后再翻下一页：
+
+```bash
+# 采集中标候选人公示 10 页（含全文与关联公告）
+.venv/bin/miit-crawler assist --target candidate_publicity --max-pages 10
+
+# 顺序采集中标三子类各 20 页
+.venv/bin/miit-crawler assist --target award --max-pages 20
+
+# 顺序采集招标三子类各 20 页
+.venv/bin/miit-crawler assist --target bid --max-pages 20
+```
+
+### 模式 B：纯人工浏览被动记录模式（`watch`）
+如果您希望完全由自己控制浏览器里的筛选、翻页和点击，脚本仅在后台被动监听并将所有看过的列表与全文详情无损落盘：
+
+```bash
+.venv/bin/miit-crawler watch
+```
+
+### 快捷脚本（`scripts/`）
+
+```bash
+bash scripts/01_collect_awards.sh      # 采集中标信息（可追加 CLI 参数，如 --list-only --max-pages 50）
+bash scripts/02_collect_bids.sh        # 采集招标信息
+bash scripts/03_fetch_details.sh       # 补采未拉取的中标详情全文
+bash scripts/04_clean_and_export.sh    # 清洗并导出结构化数据
+```
+
+---
+
+## 四、常用 CLI 参数速查
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--target` | `award`（中标三子类）/ `bid`（招标三子类）/ `all` / 单个或逗号分隔子类型：`candidate_publicity`、`result_publicity`、`performance_publicity`、`bid_bulletin`、`prequalification`、`termination` |
+| `--list-only` | `assist` 专用：仅记录列表索引与 UUID，不逐条点击详情（配合 `details` 使用） |
+| `--max-pages N` | 每个子栏目本次最多采集页数；设为 `0` 表示不限页数直到末页 |
+| `--start-page N` | 手动指定起始页码（默认从 `1` 或 SQLite 断点页的下一页续采） |
+| `--no-resume` | 忽略 SQLite 历史断点，强制从 `--start-page` 重新开始 |
+| `--start-date` / `--end-date` | 按发布日期过滤，格式 `YYYY-MM-DD` |
+| `--all-validity` | 显式勾选“全部”有效期并点击查询（默认关闭，避免站点已返回全量时多弹一次验证码） |
+| `--limit N` | `details` 专用：本次最多补采条数；设为 `0` 表示补齐全部待采记录 |
+
+---
+
+## 五、输出目录与结构化字段说明
+
+### 目录结构
+```text
+.
+├── config/categories.yaml               # 栏目、已知接口与礼貌速率配置
+├── data/
+│   ├── raw/                             # 原始数据只增不改（支持反复调整规则重新 clean）
+│   │   ├── lists/<category>/<subtype>/  # 列表页原始 JSONL
+│   │   ├── details/<category>/<subtype>/<shard>/<uuid>.json  # 完整原始 JSON + HTML
+│   │   └── dictionaries/                # 监管单位/项目类型/招标人分类字典
+│   ├── state/crawl_state.db             # SQLite 去重、详情状态与断点续传库
+│   ├── processed/                       # clean 命令导出的结构化结果
+│   └── browser_profile/                 # Playwright 持久化 Chrome 目录
+├── logs/miit_crawler.log                # 详细运行日志
+├── scripts/                             # 快捷运行脚本
+├── src/miit_crawler/                    # 核心源码（storage / collector / cleaning / cli）
+└── tests/                               # 单元测试
+```
+
+### `data/processed/` 导出文件
+- `structured_announcements.db`：SQLite 四张规范化表（`announcements`、`award_candidates`、`related_announcements`、`attachments`）
+- `announcements_all.csv` / `announcements_award.csv` / `announcements_bid.csv` / `award_candidates.csv` / `related_announcements.csv` / `attachments.csv`（UTF-8-SIG，Excel 直接打开无乱码）
+- `announcements_all.parquet` / `award_candidates.parquet`（适合 pandas / DuckDB / R / Stata 实证分析）
+- `structured_announcements.xlsx`（多工作表汇总簿）
+
+### 核心字段
+- **公告主表 (`announcements`)**：`uuid`、`category`（`award`/`bid`）、`subtype`、`subtype_label`、`bid_id`、`bid_package_id`、`title`、`publish_date`、`sign_date`、`project_name`、`project_code`、`operator_group`（中国移动/中国联通/中国电信/中国铁塔/中国广电/其他）、`province`、`tenderee`（招标人）、`agency`（招标代理机构）、`supervisor`（行政监督部门）、`publicity_start_date` / `publicity_end_date`、`candidate_count`、`first_candidate_name`、`first_candidate_amount_excl_tax_yuan`、`first_candidate_amount_incl_tax_yuan`、`objection_contact` / `objection_phone` / `objection_email`、`bid_method`、`budget_amount_yuan`、`doc_acquire_start` / `doc_acquire_end`、`bid_deadline`、`bid_opening_time`、**`full_text`（完整公告纯文本）**、`parse_warnings`。
+- **中标候选人/中标人明细表 (`award_candidates`)**：通过 `announcement_uuid` 与主表一对多关联，融合官方 `otherInfos` 与正文解析，包含 `lot_name`（标段/标包号）、`rank`（名次）、`candidate_name`、`bid_amount_excl_tax_yuan`（不含税报价，统一折算元）、`tax_rate`、`tax_amount_yuan`、`bid_amount_incl_tax_yuan`（含税报价，元）、`discount_rate`、`share_ratio`（中标份额）、`contract_amount_yuan`、`quality`、`delivery_period`、`evaluation_status`、`project_manager`、`qualification`。
+
+---
+
+## 六、实测避坑与常见问题（FAQ）
+
+1. **为什么不要同时开多个窗口并行采集？**
+   - 实测同一 IP 同时运行 2～3 个 Chrome 窗口并发拉取接口与请求滑块验证码时，工信部服务端会出现验证状态冲突，导致窗口无法通过滑块校验。请始终使用**单窗口**配合「`assist --list-only` → `details`」两步解耦模式。
+2. **页面弹出 `StreamConstraintsException: String length (...) exceeds the maximum length (5000000)` 怎么办？**
+   - 这是目标网站自身 Java/Jackson 后端的 5MB 字符串限制 Bug（个别公告正文内嵌超过 5MB 的 base64 图片所致）。在 `details` 模式下脚本会自动识别并跳过该条异常记录继续后续抓取；若浏览器前台因此卡住验证弹窗，按 `Ctrl+C` 终止并重新运行命令即可从断点继续。
+3. **如何运行单元测试验证代码完整性？**
+   ```bash
+   .venv/bin/pytest -v
+   ```
+
+---
+
+## 七、开源协议
+
+本项目基于 [MIT License](LICENSE) 开源，仅供学习交流与合规数据整理使用。请严格遵守目标站点的访问频率限制与相关法律法规。
