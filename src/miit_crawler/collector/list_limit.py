@@ -13,7 +13,7 @@ import json
 DEFAULT_SITE_LIMIT = 15
 
 #: 允许请求的上限；实际能用多大由服务端决定，这里只做客户端保护
-MAX_LIST_LIMIT = 500
+MAX_LIST_LIMIT = 1000
 
 #: 会被改写的列表接口（与 config/categories.yaml 中 ignore 段保持同步）
 LIST_LIMIT_URL_PATTERNS = (
