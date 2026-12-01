@@ -124,6 +124,7 @@ class ParsedResponse:
     category: str = ""
     subtype: str = ""
     page_num: int | None = None
+    page_size: int | None = None
     total_count: int | None = None
     total_pages: int | None = None
     list_items: list[RawListItem] = field(default_factory=list)
@@ -351,6 +352,9 @@ class ResponseRouter:
             or (request_body.get("page") if isinstance(request_body, dict) else None)
             or (request_body.get("pageNum") if isinstance(request_body, dict) else None)
         )
+        page_size = self._safe_int(
+            page_obj.get("pageSize") or page_obj.get("size")
+        )
         total_count = self._safe_int(
             page_obj.get("totalCount") or page_obj.get("total")
         )
@@ -409,6 +413,7 @@ class ResponseRouter:
             category=cat,
             subtype=sub,
             page_num=page_num,
+            page_size=page_size,
             total_count=total_count,
             total_pages=total_pages,
             list_items=items,

@@ -115,6 +115,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="960,820",
         help="浏览器窗口初始宽高，格式 W,H（默认 960,820）",
     )
+    p_assist.add_argument(
+        "--list-limit",
+        type=int,
+        default=0,
+        help=(
+            "实验性：改写列表请求的单页条数（0=保持站点默认 15，上限 100）。"
+            "仅调整分页参数以减少翻页次数，仍会逐次触发滑块并由人工完成；"
+            "服务端若不采纳会自动回退"
+        ),
+    )
 
     # 3. details: 详情补采模式
     p_details = subparsers.add_parser(
@@ -265,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
             profile_name=args.profile_name,
             window_position=win_pos,
             window_size=win_size,
+            list_limit=args.list_limit,
         ) as collector:
             collector.run_assist(
                 target=args.target,
