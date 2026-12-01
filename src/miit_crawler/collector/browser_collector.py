@@ -388,25 +388,39 @@ class BrowserCollector:
         limit: int = 200,
         follow: bool = False,
         poll_interval: float = 5.0,
+        concurrency: int = 3,
+        delay_min: float = 0.4,
+        delay_max: float = 0.8,
     ) -> None:
-        """对状态库中已有 UUID 但未抓详情的记录进行礼貌补采（支持 --follow 与第一步并行边翻边拉）。"""
+        """对状态库中已有 UUID 但未抓详情的记录进行温和并发补采（支持 --follow 边翻边拉）。"""
         from playwright.sync_api import sync_playwright
+
+        batch_size = max(1, min(int(concurrency), 8))
+        eff_delay_min = max(0.2, float(delay_min))
+        eff_delay_max = max(eff_delay_min, float(delay_max))
 
         specs = self.config.list_target_subtypes(target)
         skipped_uuids: set[str] = set()
 
         def _fetch_batch(max_remaining: int | None) -> list[dict[str, Any]]:
+            # 每次从数据库多取一些待采行，避免跳过已记录异常 UUID 后空转
+            fetch_cap = (
+                max(batch_size * 4, 40)
+                if max_remaining is None
+                else min(max_remaining + len(skipped_uuids), max(batch_size * 4, 40))
+            )
             batch: list[dict[str, Any]] = []
             for spec in specs:
-                rem = max(0, max_remaining - len(batch)) if max_remaining is not None else None
-                if rem == 0:
-                    break
                 rows = self.state_db.get_pending_details(
-                    category=spec.category, subtype=spec.key, limit=rem
+                    category=spec.category, subtype=spec.key, limit=fetch_cap
                 )
                 for row in rows:
                     if row["uuid"] not in skipped_uuids:
                         batch.append(row)
+                        if max_remaining is not None and len(batch) >= max_remaining:
+                            return batch
+                        if len(batch) >= batch_size * 4:
+                            return batch
             return batch
 
         initial_limit = limit if limit > 0 else None
@@ -418,11 +432,11 @@ class BrowserCollector:
         mode_hint = (
             f"持续监听模式 (--follow，队列空时每 {poll_interval:.0f}s 检查新 UUID，按 Ctrl+C 退出)"
             if follow
-            else f"单次补采模式（待采 {len(pending)} 条）"
+            else "单次补采模式"
         )
         self.console.print(
-            f"[cyan]详情补采已启动：{mode_hint} | 礼貌间隔 "
-            f"{self.config.rate_limit.detail_delay_min}~{self.config.rate_limit.detail_delay_max}s。[/cyan]"
+            f"[cyan]详情补采已启动：{mode_hint} | 并发数 {batch_size} | 批次礼貌间隔 "
+            f"{eff_delay_min:.2f}~{eff_delay_max:.2f}s。[/cyan]"
         )
 
         with sync_playwright() as pw:
@@ -432,6 +446,7 @@ class BrowserCollector:
             time.sleep(1.5)
 
             fetched_count = 0
+            start_ts = time.monotonic()
             waiting_logged = False
             stop_requested = False
             try:
@@ -452,94 +467,129 @@ class BrowserCollector:
                         continue
 
                     waiting_logged = False
-                    for row in pending:
-                        if page.is_closed():
-                            stop_requested = True
+                    # 按 batch_size 切分小批次并发拉取
+                    for offset in range(0, len(pending), batch_size):
+                        if page.is_closed() or stop_requested:
                             break
-                        if limit > 0 and fetched_count >= limit:
-                            stop_requested = True
-                            break
+                        chunk = pending[offset : offset + batch_size]
+                        if limit > 0:
+                            chunk = chunk[: max(0, limit - fetched_count)]
+                            if not chunk:
+                                stop_requested = True
+                                break
 
-                        subtype = row["subtype"]
-                        uuid = row["uuid"]
-                        endpoint = self._resolve_detail_endpoint(subtype)
-                        if not endpoint:
-                            self.console.print(
-                                f"[yellow]跳过 {subtype}（尚未学习到该子栏目的详情接口）。[/yellow]"
-                            )
-                            skipped_uuids.add(uuid)
-                            continue
-
-                        req_url = (
-                            f"{endpoint}&uuid={uuid}"
-                            if "?" in endpoint
-                            else f"{endpoint}?uuid={uuid}"
-                        )
-                        result = page.evaluate(
-                            """async (url) => {
-                                const resp = await fetch(url, { credentials: 'include' });
-                                const text = await resp.text();
-                                return { status: resp.status, text };
-                            }""",
-                            req_url,
-                        )
-                        if result["status"] != 200:
-                            if (
-                                result["status"] == 500
-                                and "StreamConstraintsException" in (result.get("text") or "")
-                            ):
+                        req_items: list[dict[str, Any]] = []
+                        row_by_uuid: dict[str, tuple[dict[str, Any], str]] = {}
+                        for row in chunk:
+                            subtype = row["subtype"]
+                            uuid = row["uuid"]
+                            endpoint = self._resolve_detail_endpoint(subtype)
+                            if not endpoint:
                                 self.console.print(
-                                    f"[yellow]跳过异常超长公告 UUID={uuid}（服务端 5MB JSON 上限报错）。[/yellow]"
+                                    f"[yellow]跳过 {subtype}（尚未学习到该子栏目的详情接口）。[/yellow]"
                                 )
                                 skipped_uuids.add(uuid)
                                 continue
-                            self.console.print(
-                                f"[red]接口返回 HTTP {result['status']}，已立即停止补采以遵守站点限制。[/red]"
+                            req_url = (
+                                f"{endpoint}&uuid={uuid}"
+                                if "?" in endpoint
+                                else f"{endpoint}?uuid={uuid}"
                             )
-                            stop_requested = True
-                            break
+                            req_items.append({"uuid": uuid, "url": req_url})
+                            row_by_uuid[uuid] = (row, req_url)
 
-                        try:
-                            payload = json.loads(result["text"])
-                        except json.JSONDecodeError:
-                            self.console.print("[red]响应非 JSON（可能触发验证或限流），已立即停止。[/red]")
-                            stop_requested = True
-                            break
+                        if not req_items:
+                            continue
 
-                        if not isinstance(payload, dict) or payload.get("code") != 0:
-                            self.console.print(
-                                f"[red]接口返回非成功状态（code={payload.get('code') if isinstance(payload, dict) else '?'}），"
-                                "已立即停止补采。[/red]"
-                            )
-                            stop_requested = True
-                            break
-
-                        self.active_category = row["category"]
-                        self.active_subtype = subtype
-                        self.pending_click_title = row.get("title") or ""
-                        self.pending_click_date = row.get("publish_date") or ""
-                        parsed = self.router.classify_and_parse(
-                            url=req_url,
-                            payload=payload,
-                            active_category=row["category"],
-                            active_subtype=subtype,
-                            active_page_url=page.url,
-                            fallback_title=self.pending_click_title,
-                            fallback_publish_date=self.pending_click_date,
+                        results = page.evaluate(
+                            """async (items) => {
+                                return await Promise.all(items.map(async (item) => {
+                                    try {
+                                        const resp = await fetch(item.url, { credentials: 'include' });
+                                        const text = await resp.text();
+                                        return { uuid: item.uuid, status: resp.status, text, error: '' };
+                                    } catch (e) {
+                                        return { uuid: item.uuid, status: 0, text: '', error: String(e) };
+                                    }
+                                }));
+                            }""",
+                            req_items,
                         )
-                        if parsed.kind == "detail":
-                            self._handle_parsed_response(parsed)
-                            fetched_count += 1
-                        else:
-                            self.console.print(
-                                f"[yellow]UUID={uuid} 返回结构未识别为详情，已跳过。[/yellow]"
-                            )
-                            skipped_uuids.add(uuid)
 
-                        self._polite_sleep(
-                            self.config.rate_limit.detail_delay_min,
-                            self.config.rate_limit.detail_delay_max,
-                        )
+                        for res in results:
+                            uuid = res["uuid"]
+                            row, req_url = row_by_uuid[uuid]
+                            subtype = row["subtype"]
+
+                            if res.get("error"):
+                                self.console.print(
+                                    f"[red]请求异常 ({res['error']})，已立即停止补采以保护连接。[/red]"
+                                )
+                                stop_requested = True
+                                break
+
+                            if res["status"] != 200:
+                                if (
+                                    res["status"] == 500
+                                    and "StreamConstraintsException" in (res.get("text") or "")
+                                ):
+                                    self.console.print(
+                                        f"[yellow]跳过异常超长公告 UUID={uuid}（服务端 5MB JSON 上限报错）。[/yellow]"
+                                    )
+                                    skipped_uuids.add(uuid)
+                                    continue
+                                self.console.print(
+                                    f"[red]接口返回 HTTP {res['status']}，已立即停止补采以遵守站点限制。[/red]"
+                                )
+                                stop_requested = True
+                                break
+
+                            try:
+                                payload = json.loads(res["text"])
+                            except json.JSONDecodeError:
+                                self.console.print("[red]响应非 JSON（可能触发验证或限流），已立即停止。[/red]")
+                                stop_requested = True
+                                break
+
+                            if not isinstance(payload, dict) or payload.get("code") != 0:
+                                self.console.print(
+                                    f"[red]接口返回非成功状态（code={payload.get('code') if isinstance(payload, dict) else '?'}），"
+                                    "已立即停止补采。[/red]"
+                                )
+                                stop_requested = True
+                                break
+
+                            self.active_category = row["category"]
+                            self.active_subtype = subtype
+                            self.pending_click_title = row.get("title") or ""
+                            self.pending_click_date = row.get("publish_date") or ""
+                            parsed = self.router.classify_and_parse(
+                                url=req_url,
+                                payload=payload,
+                                active_category=row["category"],
+                                active_subtype=subtype,
+                                active_page_url=page.url,
+                                fallback_title=self.pending_click_title,
+                                fallback_publish_date=self.pending_click_date,
+                            )
+                            if parsed.kind == "detail":
+                                self._handle_parsed_response(parsed)
+                                fetched_count += 1
+                            else:
+                                self.console.print(
+                                    f"[yellow]UUID={uuid} 返回结构未识别为详情，已跳过。[/yellow]"
+                                )
+                                skipped_uuids.add(uuid)
+
+                        if fetched_count > 0 and fetched_count % 60 < batch_size:
+                            elapsed_min = max((time.monotonic() - start_ts) / 60.0, 1e-6)
+                            rate = fetched_count / elapsed_min
+                            self.console.print(
+                                f"[bold cyan]▶ 实时进度：本次已补采 {fetched_count} 条 | 速率约 {rate:.0f} 条/分钟[/bold cyan]"
+                            )
+
+                        if not stop_requested:
+                            self._polite_sleep(eff_delay_min, eff_delay_max)
             except KeyboardInterrupt:
                 self.console.print("\n[yellow]收到中断信号，已保存当前补采进度。[/yellow]")
             finally:

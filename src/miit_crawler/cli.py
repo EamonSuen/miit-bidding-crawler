@@ -135,6 +135,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="--follow 模式下的轮询间隔秒数（默认 5.0）",
     )
+    p_details.add_argument(
+        "--concurrency",
+        type=int,
+        default=3,
+        help="单浏览器内每批并发拉取详情条数（默认 3，上限 8，推荐 2~4 以兼顾速度与温和度）",
+    )
+    p_details.add_argument(
+        "--delay-min",
+        type=float,
+        default=0.4,
+        help="每批详情拉取后的最小礼貌间隔秒数（默认 0.4，下限 0.2）",
+    )
+    p_details.add_argument(
+        "--delay-max",
+        type=float,
+        default=0.8,
+        help="每批详情拉取后的最大礼貌间隔秒数（默认 0.8）",
+    )
 
     # 4. clean: 结构化清洗导出
     p_clean = subparsers.add_parser(
@@ -259,6 +277,9 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 follow=args.follow,
                 poll_interval=args.poll_interval,
+                concurrency=args.concurrency,
+                delay_min=args.delay_min,
+                delay_max=args.delay_max,
             )
         return 0
 
