@@ -41,7 +41,7 @@ from rich.text import Text
 from miit_tenders.config import AppConfig
 from miit_tenders.models import utc_now_iso
 from miit_tenders.net import EgressGateway, EgressSlot, GatewayError, render_slots
-from miit_tenders.net.socks_probe import fetch_egress_ip
+from miit_tenders.net.socks_probe import DIRECT_IP_ECHO_URLS, IP_ECHO_URLS, fetch_egress_ip
 from miit_tenders.net.vless import ProxyEndpoint
 from miit_tenders.storage import RawStore, StateDB
 
@@ -63,6 +63,25 @@ def _next_cooldown(consecutive_failures: int, *, is_captcha: bool = False) -> fl
     return float(min(cap, base * (2**step)))
 
 
+def _next_delay_scale(
+    current_scale: float,
+    *,
+    is_captcha: bool = False,
+    throttled: bool = False,
+    ran_for: float = 0.0,
+) -> float:
+    """节点异常重启时计算下次启动的节拍倍率，避免快节点复活后立刻再次撞上限流线。"""
+    scale = max(1.0, float(current_scale))
+    if is_captcha:
+        return round(min(3.0, scale * 1.5), 2)
+    if throttled:
+        factor = 1.2 if ran_for >= HEALTHY_RESET_SECONDS * 2 else 1.35
+        return round(min(2.5, scale * factor), 2)
+    if ran_for >= HEALTHY_RESET_SECONDS * 3 and scale > 1.0:
+        return round(max(1.0, scale * 0.9), 2)
+    return round(scale, 2)
+
+
 @dataclass
 class _WorkerState:
     """单条出口链路对应的工作进程监督状态。"""
@@ -82,6 +101,8 @@ class _WorkerState:
     last_ok_at: float = 0.0
     health: str = "starting"  # starting | ok | warn
     health_note: str = ""
+    delay_scale: float = 1.0
+    last_throttle_at: float = 0.0
 
 
 def _update_worker_health_from_line(ws: _WorkerState, line: str) -> None:
@@ -98,12 +119,18 @@ def _update_worker_health_from_line(ws: _WorkerState, line: str) -> None:
     if "出口被限流" in stripped:
         ws.health = "warn"
         ws.health_note = "限流退避"
+        ws.last_throttle_at = time.monotonic()
     elif "返回内容非 JSON" in stripped:
         ws.health = "warn"
         ws.health_note = "非JSON重试"
+        ws.last_throttle_at = time.monotonic()
     elif "触发滑块验证" in stripped:
         ws.health = "warn"
         ws.health_note = "触发验证"
+        ws.last_throttle_at = time.monotonic()
+    elif "节拍放缓至" in stripped:
+        ws.health = "warn"
+        ws.last_throttle_at = time.monotonic()
     elif "打开站点首页失败" in stripped:
         ws.health = "warn"
         ws.health_note = "连站重试"
@@ -132,6 +159,8 @@ def _format_node_badge(ws: _WorkerState, now: float) -> tuple[str, str]:
             parts.append(ws.slot.name[:24])
         if ws.total_restarts > 0:
             parts.append(f"重连#{ws.total_restarts}")
+        if ws.delay_scale > 1.05:
+            parts.append(f"降速{ws.delay_scale:.1f}x")
         return badge, " · ".join(parts)
 
     if ws.status == "cooling":
@@ -428,7 +457,14 @@ def run_fleet(
         worker_count = max(1, min(worker_count, len(unique_healthy)))
         if limit > 0:
             worker_count = max(1, min(worker_count, limit))
-        chosen = unique_healthy[:worker_count]
+        if worker_count < len(unique_healthy):
+            ranked = sorted(
+                unique_healthy,
+                key=lambda s: (s.latency_ms <= 0, s.latency_ms or float("inf")),
+            )
+            chosen = ranked[:worker_count]
+        else:
+            chosen = unique_healthy[:worker_count]
 
         # 平均分配本次条数上限（0 表示不限）
         limits: list[int] = [0] * len(chosen)
@@ -458,10 +494,9 @@ def run_fleet(
         monitor_db = StateDB(cfg.state_db_path)
 
         def _remaining_work() -> tuple[int, int]:
-            """返回 (当前总已采, 剩余有效待采条数)；复用单一连接仅做只读查询。"""
+            """返回 (当前总已采, 剩余有效待采条数)；复用单一连接执行单次聚合只读查询。"""
             assert monitor_db is not None
-            done_now, pending_now = monitor_db.count_details_progress(pairs)
-            skip_now = monitor_db.count_detail_skips(pairs)
+            done_now, pending_now, skip_now = monitor_db.count_details_summary(pairs)
             return done_now, max(pending_now - skip_now, 0)
 
         task_id: Any = None
@@ -506,7 +541,7 @@ def run_fleet(
             nonlocal last_bar_ts
             if progress is None or task_id is None:
                 return
-            if not force and (now_ts - last_bar_ts < 1.0):
+            if not force and (now_ts - last_bar_ts < 2.0):
                 return
             last_bar_ts = now_ts
             done_now, eff_pending = _remaining_work()
@@ -533,6 +568,8 @@ def run_fleet(
             )
 
         def _spawn_worker(ws: _WorkerState, worker_limit: int) -> None:
+            eff_delay_min = round(delay_min * ws.delay_scale, 2)
+            eff_delay_max = round(delay_max * ws.delay_scale, 2)
             command = _worker_command(
                 cfg,
                 slot=ws.slot,
@@ -542,8 +579,8 @@ def run_fleet(
                 follow=follow,
                 poll_interval=poll_interval,
                 concurrency=concurrency,
-                delay_min=delay_min,
-                delay_max=delay_max,
+                delay_min=eff_delay_min,
+                delay_max=eff_delay_max,
                 channel=channel,
                 headless=not headed,
             )
@@ -576,7 +613,10 @@ def run_fleet(
 
             def _do_probe() -> None:
                 try:
-                    res = fetch_egress_ip("127.0.0.1", ws.slot.socks_port, timeout=10.0)
+                    urls = DIRECT_IP_ECHO_URLS if ws.slot.is_direct else IP_ECHO_URLS
+                    res = fetch_egress_ip(
+                        "127.0.0.1", ws.slot.socks_port, urls=urls, timeout=10.0
+                    )
                     ws.probe_result = (True, res.ip)
                 except Exception as exc:  # noqa: BLE001
                     ws.probe_result = (False, str(exc))
@@ -650,6 +690,17 @@ def run_fleet(
                     continue
 
                 is_captcha = code == EXIT_CAPTCHA
+                recently_throttled = (
+                    ws.health_note in ("限流退避", "非JSON重试", "触发验证")
+                    or (ws.last_throttle_at > 0 and (now - ws.last_throttle_at) <= 240.0)
+                )
+                prev_scale = ws.delay_scale
+                ws.delay_scale = _next_delay_scale(
+                    ws.delay_scale,
+                    is_captcha=is_captcha,
+                    throttled=recently_throttled,
+                    ran_for=ran_for,
+                )
                 cooldown = _next_cooldown(ws.consecutive_failures, is_captcha=is_captcha)
                 ws.status = "cooling"
                 ws.next_retry_at = now + cooldown
@@ -658,9 +709,14 @@ def run_fleet(
                     ws.health_note = "触发验证"
                 elif not ws.health_note:
                     ws.health_note = f"退出码 {code}"
+                pace_hint = (
+                    f"，复活后节拍降速至 {ws.delay_scale:.2f}x"
+                    if ws.delay_scale > prev_scale
+                    else ""
+                )
                 out.print(
                     f"[yellow]{rich_escape(ws.prefix)} {reason}，任务已释放；"
-                    f"{cooldown:.0f}s 后重新探测并自动拉起（第 {ws.total_restarts + 1} 次恢复）…[/yellow]"
+                    f"{cooldown:.0f}s 后重新探测并自动拉起（第 {ws.total_restarts + 1} 次恢复{pace_hint}）…[/yellow]"
                 )
 
             # 2) 冷却到期的节点发起轻量 SOCKS5 探测（链路未通不浪费启动浏览器）
@@ -686,17 +742,49 @@ def run_fleet(
                     if not follow and eff_pending <= 0:
                         ws.status = "done"
                         continue
+                    conflict = next(
+                        (
+                            o
+                            for o in worker_states
+                            if o is not ws
+                            and o.status == "running"
+                            and info
+                            and o.slot.egress_ip == info
+                        ),
+                        None,
+                    )
+                    if conflict is not None:
+                        cooldown = _next_cooldown(max(1, ws.consecutive_failures))
+                        ws.status = "cooling"
+                        ws.next_retry_at = now + cooldown
+                        ws.health_note = f"与w{conflict.index}同IP"
+                        out.print(
+                            f"[yellow]{rich_escape(ws.prefix)} 探测出口 IP（{info}）与活跃节点 "
+                            f"{rich_escape(conflict.prefix)} 冲突，暂缓拉起，{cooldown:.0f}s 后复测…[/yellow]"
+                        )
+                        continue
                     next_limit = 0
                     if limit > 0:
                         remain_global = max(0, limit - max(done_now - start_done, 0))
                         if remain_global <= 0:
                             ws.status = "done"
                             continue
-                        next_limit = min(ws.quota, remain_global) if ws.quota > 0 else remain_global
+                        if ws.quota > 0:
+                            remain_self = max(0, ws.quota - ws.fetched)
+                            next_limit = (
+                                min(remain_self, remain_global)
+                                if remain_self > 0
+                                else remain_global
+                            )
+                        else:
+                            next_limit = remain_global
                     ws.slot.egress_ip = info
                     ws.total_restarts += 1
+                    pace_note = (
+                        f"，节拍 {ws.delay_scale:.2f}x" if ws.delay_scale > 1.05 else ""
+                    )
                     out.print(
-                        f"[green]{rich_escape(ws.prefix)} 链路已恢复（出口 {info}），"
+                        f"[green]{rich_escape(ws.prefix)} 链路已恢复（出口 {info}{pace_note}），"
                         f"重新拉起工作进程（第 {ws.total_restarts} 次恢复）…[/green]"
                     )
                     _spawn_worker(ws, next_limit)

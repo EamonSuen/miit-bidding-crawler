@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS announcements (
     detail_claim_until REAL DEFAULT 0,
     detail_skipped_reason TEXT DEFAULT '',
     detail_skipped_at TEXT DEFAULT '',
+    detail_fail_count INTEGER NOT NULL DEFAULT 0,
+    detail_next_retry_at REAL NOT NULL DEFAULT 0,
     first_seen_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     raw_list_json TEXT NOT NULL
@@ -147,6 +149,8 @@ class StateDB:
         ("detail_claim_until", "REAL DEFAULT 0"),
         ("detail_skipped_reason", "TEXT DEFAULT ''"),
         ("detail_skipped_at", "TEXT DEFAULT ''"),
+        ("detail_fail_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("detail_next_retry_at", "REAL NOT NULL DEFAULT 0"),
     )
 
     def __init__(self, db_path: Path) -> None:
@@ -172,6 +176,17 @@ class StateDB:
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_announcements_claim "
             "ON announcements (detail_fetched, detail_claim_until)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_announcements_claim_order "
+            "ON announcements (detail_fetched, detail_skipped_reason, publish_date DESC, first_seen_at ASC, uuid ASC) "
+            "WHERE detail_fetched = 0 AND detail_skipped_reason = ''"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_announcements_claim_pair "
+            "ON announcements (category, subtype, detail_fetched, detail_skipped_reason, "
+            "publish_date DESC, first_seen_at ASC, uuid ASC) "
+            "WHERE detail_fetched = 0 AND detail_skipped_reason = ''"
         )
         # 首次升级：把已有 list_pages 回填到按 (page_size, page_num) 分键的覆盖表，
         # 避免后续大页翻页覆盖历史小页记录导致断点回退。
@@ -438,6 +453,8 @@ class StateDB:
                     detail_claim_until = 0,
                     detail_skipped_reason = '',
                     detail_skipped_at = '',
+                    detail_fail_count = 0,
+                    detail_next_retry_at = 0,
                     updated_at = ?
                 WHERE uuid = ?
                 """,
@@ -612,16 +629,17 @@ class StateDB:
                        bid_package_id, detail_file_path
                 FROM announcements
                 WHERE detail_fetched = 0
-                  AND COALESCE(detail_skipped_reason, '') = ''
+                  AND detail_skipped_reason = ''
                   AND (
-                        COALESCE(detail_claim_owner, '') = ''
-                     OR COALESCE(detail_claim_until, 0) < ?
+                        detail_claim_owner = ''
+                     OR detail_claim_until < ?
                   )
+                  AND detail_next_retry_at <= ?
                   AND ({pair_clause})
                 ORDER BY publish_date DESC, first_seen_at ASC, uuid ASC
                 LIMIT ?
                 """,
-                [now_ts, *pair_params, limit],
+                [now_ts, now_ts, *pair_params, limit],
             ).fetchall()
             if rows:
                 uuids = [str(row["uuid"]) for row in rows]
@@ -683,6 +701,77 @@ class StateDB:
         self.conn.commit()
         return cur.rowcount or 0
 
+    def record_detail_failure(
+        self,
+        owner: str,
+        uuid: str,
+        reason: str,
+        *,
+        max_failures: int = 5,
+    ) -> tuple[int, bool]:
+        """记录单条公告的服务端/内容级异常，防止“毒丸任务”在多 IP 间反复弹跳。
+
+        - 第 1 次失败：仅计数并立即释放（不设延迟），允许其他健康 IP 立刻接手重试；
+        - 第 2 次起：按指数退避延后再次领取时间（60s → 180s → 540s），移出队头；
+        - 达到 ``max_failures`` 次：自动标记跳过（可用 ``--retry-skipped`` 重试）。
+
+        返回 ``(累计失败次数, 是否已自动跳过)``。
+        """
+        now_ts = time.time()
+        now_iso = utc_now_iso()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT detail_fail_count FROM announcements WHERE uuid = ?",
+                [uuid],
+            ).fetchone()
+            if row is None:
+                self.conn.rollback()
+                return 0, False
+            new_count = int(row["detail_fail_count"] or 0) + 1
+            if new_count >= max(2, int(max_failures)):
+                skip_msg = f"连续异常自动跳过（{new_count}次：{reason[:120]}）"
+                self.conn.execute(
+                    """
+                    UPDATE announcements
+                    SET detail_fail_count = ?,
+                        detail_next_retry_at = 0,
+                        detail_skipped_reason = ?,
+                        detail_skipped_at = ?,
+                        detail_claim_owner = CASE WHEN detail_claim_owner = ? THEN '' ELSE detail_claim_owner END,
+                        detail_claim_until = CASE WHEN detail_claim_owner = ? THEN 0 ELSE detail_claim_until END,
+                        updated_at = ?
+                    WHERE uuid = ?
+                    """,
+                    [new_count, skip_msg[:200], now_iso, owner, owner, now_iso, uuid],
+                )
+                self.conn.commit()
+                return new_count, True
+
+            retry_delay = (
+                0.0
+                if new_count < 2
+                else float(min(1800.0, 60.0 * (3 ** (new_count - 2))))
+            )
+            next_retry_at = (now_ts + retry_delay) if retry_delay > 0 else 0.0
+            self.conn.execute(
+                """
+                UPDATE announcements
+                SET detail_fail_count = ?,
+                    detail_next_retry_at = ?,
+                    detail_claim_owner = CASE WHEN detail_claim_owner = ? THEN '' ELSE detail_claim_owner END,
+                    detail_claim_until = CASE WHEN detail_claim_owner = ? THEN 0 ELSE detail_claim_until END,
+                    updated_at = ?
+                WHERE uuid = ?
+                """,
+                [new_count, next_retry_at, owner, owner, now_iso, uuid],
+            )
+            self.conn.commit()
+            return new_count, False
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def mark_detail_skipped(self, uuid: str, reason: str) -> None:
         """永久跳过某条公告（如服务端 5MB 上限），避免每次运行重复下载。"""
         self.conn.execute(
@@ -701,8 +790,11 @@ class StateDB:
             cur = self.conn.execute(
                 """
                 UPDATE announcements
-                SET detail_skipped_reason = '', detail_skipped_at = ''
-                WHERE COALESCE(detail_skipped_reason, '') != ''
+                SET detail_skipped_reason = '', detail_skipped_at = '',
+                    detail_fail_count = 0, detail_next_retry_at = 0
+                WHERE detail_skipped_reason != ''
+                   OR detail_fail_count > 0
+                   OR detail_next_retry_at > 0
                 """
             )
         else:
@@ -713,8 +805,13 @@ class StateDB:
             cur = self.conn.execute(
                 f"""
                 UPDATE announcements
-                SET detail_skipped_reason = '', detail_skipped_at = ''
-                WHERE COALESCE(detail_skipped_reason, '') != '' AND ({pair_clause})
+                SET detail_skipped_reason = '', detail_skipped_at = '',
+                    detail_fail_count = 0, detail_next_retry_at = 0
+                WHERE (
+                    detail_skipped_reason != ''
+                    OR detail_fail_count > 0
+                    OR detail_next_retry_at > 0
+                ) AND ({pair_clause})
                 """,
                 params,
             )
@@ -1034,8 +1131,15 @@ class StateDB:
         self, pairs: list[tuple[str, str]]
     ) -> tuple[int, int]:
         """统计指定 (category, subtype) 集合的 (已采详情数, 待采详情数)。"""
+        done, pending, _skipped = self.count_details_summary(pairs)
+        return done, pending
+
+    def count_details_summary(
+        self, pairs: list[tuple[str, str]]
+    ) -> tuple[int, int, int]:
+        """单次聚合统计指定 (category, subtype) 集合的 (已采详情数, 待采详情数, 跳过数)。"""
         if not pairs:
-            return 0, 0
+            return 0, 0, 0
         clauses = " OR ".join("(category = ? AND subtype = ?)" for _ in pairs)
         params: list[Any] = []
         for cat, sub in pairs:
@@ -1044,13 +1148,14 @@ class StateDB:
             f"""
             SELECT
                 COALESCE(SUM(CASE WHEN detail_fetched = 1 THEN 1 ELSE 0 END), 0) AS done_cnt,
-                COALESCE(SUM(CASE WHEN detail_fetched = 0 THEN 1 ELSE 0 END), 0) AS pending_cnt
+                COALESCE(SUM(CASE WHEN detail_fetched = 0 THEN 1 ELSE 0 END), 0) AS pending_cnt,
+                COALESCE(SUM(CASE WHEN detail_skipped_reason != '' THEN 1 ELSE 0 END), 0) AS skip_cnt
             FROM announcements
             WHERE {clauses}
             """,
             params,
         ).fetchone()
-        return int(row["done_cnt"]), int(row["pending_cnt"])
+        return int(row["done_cnt"]), int(row["pending_cnt"]), int(row["skip_cnt"])
 
     def get_latest_list_progress(
         self, category: str, subtype: str

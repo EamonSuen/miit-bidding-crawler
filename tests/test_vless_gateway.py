@@ -5,9 +5,12 @@ from __future__ import annotations
 import pytest
 
 from miit_tenders.net.gateway import EgressGateway
+from miit_tenders.net.socks_probe import _extract_ip
 from miit_tenders.net.vless import (
+    DirectEndpoint,
     ShadowsocksEndpoint,
     VlessParseError,
+    parse_direct_uri,
     parse_links,
     parse_ss_uri,
     parse_vless_uri,
@@ -279,3 +282,27 @@ def test_parse_shadowsocks_sip002_legacy_and_2022(tmp_path) -> None:
 def test_invalid_ss_links_raise(bad_ss: str) -> None:
     with pytest.raises(VlessParseError):
         parse_ss_uri(bad_ss)
+
+
+def test_parse_direct_endpoint_and_cn_ip_extraction(tmp_path) -> None:
+    ep = parse_direct_uri("direct://#本地大陆直连")
+    assert isinstance(ep, DirectEndpoint)
+    assert ep.is_direct is True
+    assert ep.label == "本地大陆直连"
+    assert ep.outbound("direct-0") == {"tag": "direct-0", "protocol": "freedom", "settings": {}}
+
+    endpoints, errors = parse_links("direct://#本地直连\n" + TCP_TLS)
+    assert errors == []
+    assert len(endpoints) == 2
+    gw = EgressGateway(tmp_path, endpoints, base_port=24200)
+    slots = gw.slots()
+    assert slots[0].is_direct is True
+    assert slots[1].is_direct is False
+    cfg = gw.build_config()
+    assert cfg["outbounds"][0]["tag"] == "direct-0"
+    assert cfg["outbounds"][0]["protocol"] == "freedom"
+
+    # 验证国内回显页纯文本 IP 提取
+    assert _extract_ip("当前 IP：221.219.213.98  来自于：中国 北京 联通".encode(), "https://myip.ipip.net") == "221.219.213.98"
+    assert _extract_ip(b"Current IP Address: 221.219.213.98\n", "https://ddns.oray.com/checkip") == "221.219.213.98"
+    assert _extract_ip(b"221.219.213.98\n", "http://ip.3322.net") == "221.219.213.98"

@@ -33,6 +33,7 @@ from miit_tenders.net import (
 )
 from miit_tenders.net.socks_probe import fetch_egress_ip
 from miit_tenders.net.vless import (
+    DirectEndpoint,
     ProxyEndpoint,
     load_links_file,
     merge_endpoints,
@@ -233,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--direct",
         action="store_true",
         help="强制使用本机直连（忽略 links.txt 与 MIIT_EGRESS_LINKS），可与代理编队同时运行共享队列",
+    )
+    p_details.add_argument(
+        "--with-direct",
+        action="store_true",
+        help="并行编队时把本机直连（大陆 IP）也加入作为一个独立工作节点（等价于在 links.txt 中添加 direct://#本地直连）",
     )
     p_details.add_argument(
         "--headless",
@@ -550,6 +556,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 2
             if endpoints:
+                if args.with_direct and not any(getattr(ep, "is_direct", False) for ep in endpoints):
+                    endpoints = [DirectEndpoint(), *endpoints]
                 from miit_tenders.collector.detail_fleet import run_fleet
 
                 return run_fleet(

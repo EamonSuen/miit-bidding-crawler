@@ -106,6 +106,9 @@ class BrowserCollector:
         self._quiet_detail_log: bool = False
         self._active_progress: Progress | None = None
         self._active_list_latest_date: str = ""
+        # 进程内详情接口缓存，避免每条公告重复读写 learned_endpoints 争抢 WAL 锁
+        self._resolved_detail_endpoints: dict[str, str] = {}
+        self._recorded_detail_endpoints: dict[str, str] = {}
 
         # 本次会话统计
         self.session_stats = {
@@ -341,21 +344,30 @@ class BrowserCollector:
 
         if parsed.kind == "detail" and parsed.detail_record is not None:
             rec = parsed.detail_record
-            # 从状态库补齐标题和发布日期（如详情接口不返回 title/publishDate）
-            meta = self.state_db.get_announcement_meta(rec.uuid)
-            if meta:
-                if not rec.title:
-                    rec.title = str(meta.get("title") or "")
-                if not rec.publish_date:
-                    rec.publish_date = _normalize_short_date(str(meta.get("publish_date") or ""))
-                if rec.category == "unknown" and meta.get("category"):
-                    rec.category = str(meta["category"])
-                if rec.subtype == "unknown" and meta.get("subtype"):
-                    rec.subtype = str(meta["subtype"])
+            # 仅在关键元信息缺失时回查状态库，减少热路径冗余读取
+            if (
+                not rec.title
+                or not rec.publish_date
+                or rec.category == "unknown"
+                or rec.subtype == "unknown"
+            ):
+                meta = self.state_db.get_announcement_meta(rec.uuid)
+                if meta:
+                    if not rec.title:
+                        rec.title = str(meta.get("title") or "")
+                    if not rec.publish_date:
+                        rec.publish_date = _normalize_short_date(
+                            str(meta.get("publish_date") or "")
+                        )
+                    if rec.category == "unknown" and meta.get("category"):
+                        rec.category = str(meta["category"])
+                    if rec.subtype == "unknown" and meta.get("subtype"):
+                        rec.subtype = str(meta["subtype"])
 
             saved_path = self.raw_store.save_detail(rec)
             self.last_detail_record = rec
             self.last_detail_path = saved_path
+            endpoint_base = rec.source_url.split("?", 1)[0]
             self.state_db.mark_detail_fetched(
                 uuid=rec.uuid,
                 category=rec.category,
@@ -365,13 +377,20 @@ class BrowserCollector:
                 publish_date=rec.publish_date,
                 bid_id=rec.bid_id,
                 bid_package_id=rec.bid_package_id,
-                detail_endpoint=rec.source_url.split("?", 1)[0],
+                detail_endpoint=endpoint_base,
             )
-            if rec.subtype and rec.subtype != "unknown":
+            if (
+                rec.subtype
+                and rec.subtype != "unknown"
+                and endpoint_base
+                and self._recorded_detail_endpoints.get(rec.subtype) != endpoint_base
+            ):
                 self.state_db.record_learned_endpoint(
                     subtype=rec.subtype,
-                    detail_endpoint=rec.source_url.split("?", 1)[0],
+                    detail_endpoint=endpoint_base,
                 )
+                self._recorded_detail_endpoints[rec.subtype] = endpoint_base
+                self._resolved_detail_endpoints[rec.subtype] = endpoint_base
             self.session_stats["details_saved"] += 1
             if not self._quiet_detail_log:
                 out_console = (
@@ -1284,13 +1303,19 @@ class BrowserCollector:
             pass
 
     def _resolve_detail_endpoint(self, subtype: str) -> str | None:
+        cached = self._resolved_detail_endpoints.get(subtype)
+        if cached:
+            return cached
         learned = self.state_db.get_learned_detail_endpoint(subtype)
         if learned:
+            self._resolved_detail_endpoints[subtype] = learned
             return learned
         spec = self.config.subtypes.get(subtype)
         if spec and spec.known_detail_endpoints:
             path = spec.known_detail_endpoints[0]
-            return path if path.startswith("http") else f"{self.config.base_url}{path}"
+            resolved = path if path.startswith("http") else f"{self.config.base_url}{path}"
+            self._resolved_detail_endpoints[subtype] = resolved
+            return resolved
         return None
 
     @staticmethod

@@ -40,7 +40,7 @@ SUPPORTED_SS_METHODS = (
     "none",
     "plain",
 )
-SUPPORTED_SCHEMES = ("vless://", "ss://")
+SUPPORTED_SCHEMES = ("vless://", "ss://", "direct://")
 
 _TRANSPORT_ALIASES = {
     "": "tcp",
@@ -242,7 +242,35 @@ class ShadowsocksEndpoint:
         }
 
 
-ProxyEndpoint = Union[VlessEndpoint, ShadowsocksEndpoint]
+@dataclass(frozen=True)
+class DirectEndpoint:
+    """本机直连出口（通过 Xray freedom 出站，绕过系统 HTTP 代理直连国内目标站）。"""
+
+    raw: str = "direct://#本地直连"
+    name: str = "本地直连"
+
+    @property
+    def tag_prefix(self) -> str:
+        return "direct"
+
+    @property
+    def is_direct(self) -> bool:
+        return True
+
+    @property
+    def label(self) -> str:
+        return self.name or "本地直连"
+
+    @property
+    def fingerprint_for_log(self) -> str:
+        digest = hashlib.sha256(self.raw.encode("utf-8")).hexdigest()[:10]
+        return f"direct#{digest}"
+
+    def outbound(self, tag: str) -> dict[str, Any]:
+        return {"tag": tag, "protocol": "freedom", "settings": {}}
+
+
+ProxyEndpoint = Union[VlessEndpoint, ShadowsocksEndpoint, DirectEndpoint]
 
 
 def _decode_base64_text(token: str) -> str:
@@ -352,6 +380,16 @@ def parse_ss_uri(uri: str) -> ShadowsocksEndpoint:
     )
 
 
+def parse_direct_uri(uri: str) -> DirectEndpoint:
+    """解析本机直连占位链接（如 ``direct://`` 或 ``direct://#本地直连``）。"""
+    raw = uri.strip()
+    if not raw.lower().startswith("direct://"):
+        raise VlessParseError("不是 direct:// 链接")
+    parts = urllib.parse.urlsplit(raw)
+    name = urllib.parse.unquote(parts.fragment or "").strip() or "本地直连"
+    return DirectEndpoint(raw=raw, name=name)
+
+
 def parse_proxy_uri(uri: str) -> ProxyEndpoint:
     raw = uri.strip()
     low = raw.lower()
@@ -359,7 +397,9 @@ def parse_proxy_uri(uri: str) -> ProxyEndpoint:
         return parse_vless_uri(raw)
     if low.startswith("ss://"):
         return parse_ss_uri(raw)
-    raise VlessParseError("暂仅支持 vless:// 与 ss:// 链接")
+    if low.startswith("direct://"):
+        return parse_direct_uri(raw)
+    raise VlessParseError("暂仅支持 vless://、ss:// 与 direct:// 链接")
 
 
 def parse_vless_uri(uri: str) -> VlessEndpoint:

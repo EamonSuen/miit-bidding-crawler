@@ -16,7 +16,8 @@ import json
 import os
 import socket
 import time
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Callable
 
 from rich.progress import (
     BarColumn,
@@ -32,9 +33,12 @@ from rich.progress import (
 if TYPE_CHECKING:  # pragma: no cover - 仅用于类型提示
     from .browser_collector import BrowserCollector
 
-CLAIM_LEASE_SECONDS = 900.0
+CLAIM_LEASE_SECONDS = 300.0
+CLAIM_RENEW_INTERVAL_SECONDS = 90.0
 MAX_CONSECUTIVE_FAILURES = 5
-RATE_LIMIT_BACKOFF_SECONDS = 20.0
+RATE_LIMIT_BACKOFF_SECONDS = 15.0
+SOFT_LIMIT_BACKOFF_SECONDS = 10.0
+RETRY_BACKOFF_SECONDS = 5.0
 FETCH_TIMEOUT_MS = 25_000
 HEARTBEAT_INTERVAL_SECONDS = 20.0
 RATE_LIMIT_STATUS = {403, 409, 429, 502, 503, 504}
@@ -42,6 +46,111 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_CAPTCHA = 3
 EXIT_INTERRUPTED = 130
+
+
+@dataclass
+class _AdaptivePacer:
+    """单节点自适应节拍器（按请求起止周期控频 + AIMD 拥塞控制）。
+
+    核心思路：
+    1. 用「起止周期（start-to-start）」替代「完成后固定休眠」：
+       - 慢节点（海外高延迟代理）不再在 1.5s 网络往返后又固定白睡 1s，吞吐更高；
+       - 快节点（本地直连/低延迟代理）被平滑限制在合理周期内，不会以 2 倍 QPS 冲穿单 IP 限流墙。
+    2. 根据节点实时反馈执行 AIMD 自适应：
+       - 命中限流或非 JSON 拦截时乘性降速，并记住安全下界，避免反复退出重启；
+       - 连续稳定成功一定批次后缓慢回探提速，自动收敛到该 IP 的最高稳定速率。
+    """
+
+    delay_min: float
+    delay_max: float
+    batch_size: int = 1
+    min_post_gap: float = 0.0
+    floor_cycle: float = 0.0
+    max_cycle: float = 0.0
+    target_cycle: float = 0.0
+    learned_floor: float = 0.0
+    clean_streak: int = 0
+    long_clean_streak: int = 0
+    throttle_events: int = 0
+
+    def __post_init__(self) -> None:
+        d_min = max(0.4, float(self.delay_min))
+        d_max = max(d_min, float(self.delay_max))
+        self.delay_min = d_min
+        self.delay_max = d_max
+        scale = 1.0 + 0.55 * max(0, int(self.batch_size) - 1)
+        self.min_post_gap = round(max(0.25, min(0.45, d_min * 0.4)), 3)
+        self.floor_cycle = round(max(d_min * 1.5, d_max * 1.15) * scale, 3)
+        self.target_cycle = round(max(d_min * 1.9, d_max * 1.35) * scale, 3)
+        self.max_cycle = round(max(6.0 * scale, self.target_cycle * 3.5), 3)
+        self.learned_floor = self.floor_cycle
+
+    def on_success(self, count: int = 1) -> None:
+        inc = max(1, int(count))
+        self.clean_streak += inc
+        self.long_clean_streak += inc
+        if self.long_clean_streak >= 120 and self.learned_floor > self.floor_cycle:
+            self.learned_floor = round(
+                max(self.floor_cycle, self.learned_floor - 0.08), 3
+            )
+            self.long_clean_streak = 0
+        if self.clean_streak >= 20:
+            self.clean_streak = 0
+            if self.target_cycle > self.learned_floor:
+                step = max(0.06, (self.target_cycle - self.learned_floor) * 0.15)
+                self.target_cycle = round(
+                    max(self.learned_floor, self.target_cycle - step), 3
+                )
+
+    def on_throttle(self, *, severe: bool = True) -> float:
+        prev = self.target_cycle
+        self.clean_streak = 0
+        self.long_clean_streak = 0
+        self.throttle_events += 1
+        factor = 1.5 if severe else 1.35
+        floor_margin = 1.18 if severe else 1.12
+        self.learned_floor = round(
+            min(self.max_cycle, max(self.learned_floor, prev * floor_margin)), 3
+        )
+        self.target_cycle = round(
+            min(self.max_cycle, max(self.learned_floor, prev * factor)), 3
+        )
+        return self.target_cycle
+
+    def sleep_range(self, elapsed: float) -> tuple[float, float]:
+        elapsed_s = max(0.0, float(elapsed))
+        lo_cycle = self.target_cycle * 0.85
+        hi_cycle = self.target_cycle * 1.15
+        sleep_min = max(self.min_post_gap, lo_cycle - elapsed_s)
+        sleep_max = max(sleep_min + 0.12, hi_cycle - elapsed_s)
+        return round(sleep_min, 3), round(sleep_max, 3)
+
+
+def _backoff_seconds(consecutive_failures: int, outcome: str) -> float:
+    """按连续失败次数与异常类型计算指数退避秒数。"""
+    step = max(0, int(consecutive_failures) - 1)
+    if outcome == "backoff":
+        return float(min(90.0, RATE_LIMIT_BACKOFF_SECONDS * (2**step)))
+    if outcome == "soft_limit":
+        return float(min(75.0, SOFT_LIMIT_BACKOFF_SECONDS * (2**step)))
+    return float(min(45.0, RETRY_BACKOFF_SECONDS * (2.2**step)))
+
+
+def _sleep_with_heartbeat(
+    seconds: float,
+    touch_fn: Callable[[], None],
+    *,
+    step: float = HEARTBEAT_INTERVAL_SECONDS,
+) -> None:
+    """分段休眠并在长退避期间持续刷新心跳（按步长扣减，兼容单测 mock time.sleep）。"""
+    remaining = max(0.0, float(seconds))
+    chunk_s = max(1.0, float(step))
+    while remaining > 0.0:
+        nap = min(remaining, chunk_s)
+        time.sleep(nap)
+        remaining -= nap
+        if remaining > 0.0:
+            touch_fn()
 
 _FETCH_JS = """
 async ({ items, timeoutMs }) => {
@@ -96,6 +205,7 @@ def run_detail_backfill(
     batch_size = max(1, min(int(concurrency), 4))
     delay_min_s = max(0.4, float(delay_min))
     delay_max_s = max(delay_min_s, float(delay_max))
+    pacer = _AdaptivePacer(delay_min_s, delay_max_s, batch_size=batch_size)
     claim_size = max(batch_size * 4, 12)
     plain = not console.is_terminal
 
@@ -115,8 +225,7 @@ def run_detail_backfill(
     # 清掉本进程名（host:pid:worker）上次残留的领取，避免异常退出后长期占坑
     state_db.release_detail_claims(owner)
 
-    done_now, pending_now = state_db.count_details_progress(target_pairs)
-    skipped_total = state_db.count_detail_skips(target_pairs)
+    done_now, pending_now, skipped_total = state_db.count_details_summary(target_pairs)
     pending_effective = max(pending_now - skipped_total, 0)
     if pending_effective == 0 and not follow:
         console.print("[green]当前没有待补采的公告全文。[/green]")
@@ -125,8 +234,9 @@ def run_detail_backfill(
     mode_hint = f"持续监听（每 {poll_interval:.0f}s 轮询）" if follow else "单次补采"
     proxy_hint = f" | 出口 {collector.proxy}" if collector.proxy else ""
     console.print(
-        f"[cyan]全文补采已启动 | 模式：{mode_hint} | 并发：{batch_size} | 间隔："
-        f"{delay_min_s:.2f}～{delay_max_s:.2f}s{proxy_hint}（Ctrl+C 可安全退出）[/cyan]"
+        f"[cyan]全文补采已启动 | 模式：{mode_hint} | 并发：{batch_size} | 自适应周期："
+        f"~{pacer.target_cycle:.2f}s/批（基准 {delay_min_s:.2f}～{delay_max_s:.2f}s）"
+        f"{proxy_hint}（Ctrl+C 可安全退出）[/cyan]"
     )
 
     progress: Progress | None = None
@@ -159,8 +269,7 @@ def run_detail_backfill(
     def refresh_progress(description: str | None = None, extra_rate: str | None = None) -> None:
         if progress is None or task_id is None:
             return
-        done_cnt, pending_cnt = state_db.count_details_progress(target_pairs)
-        skip_cnt = state_db.count_detail_skips(target_pairs)
+        done_cnt, pending_cnt, skip_cnt = state_db.count_details_summary(target_pairs)
         eff_total = max(done_cnt + pending_cnt - skip_cnt, done_cnt, 1)
         fields: dict[str, Any] = {}
         if description:
@@ -224,14 +333,10 @@ def run_detail_backfill(
         return False
 
     def process_chunk(page: Any, chunk: list[dict[str, Any]]) -> str:
-        """处理一批（≤4 条）请求，返回 ok / backoff / retry / captcha / fatal。"""
+        """处理一批（≤4 条）请求，返回 ok / backoff / soft_limit / retry / captcha / fatal。"""
         nonlocal fetched_count, skipped_count
 
         chunk_uuids = [str(row["uuid"]) for row in chunk]
-        if state_db.renew_detail_claims(owner, chunk_uuids) < len(chunk_uuids):
-            # 租约已被其他进程接手：本批整体放弃，重新领取
-            state_db.release_detail_claims(owner, chunk_uuids)
-            return "ok"
 
         req_items: list[dict[str, str]] = []
         row_by_uuid: dict[str, tuple[dict[str, Any], str]] = {}
@@ -270,6 +375,7 @@ def run_detail_backfill(
 
         retry_uuids: list[str] = []
         backoff = False
+        soft_limit = False
         need_retry = False
         captcha_hit = False
         for res in results:
@@ -298,19 +404,27 @@ def run_detail_backfill(
                 retry_uuids.append(uuid)
                 backoff = True
                 report(
-                    f"[yellow]出口被限流（HTTP {status}），本进程退避 "
-                    f"{RATE_LIMIT_BACKOFF_SECONDS:.0f}s 后继续。[/yellow]"
+                    f"[yellow]出口被限流（HTTP {status}），释放任务并降速退避。[/yellow]"
                 )
                 continue
 
             if status != 200:
                 snippet = text.strip().replace("\n", " ")[:120]
-                report(
-                    f"[yellow]接口异常（HTTP {status}，{res.get('contentType', '')}）| "
-                    f"返回摘要：{snippet or '<空>'}，已释放任务等待重试。[/yellow]"
+                fail_cnt, auto_skipped = state_db.record_detail_failure(
+                    owner, uuid, f"HTTP {status}"
                 )
-                retry_uuids.append(uuid)
-                need_retry = True
+                if auto_skipped:
+                    skipped_count += 1
+                    report(
+                        f"[yellow]公告连续 {fail_cnt} 次返回异常（HTTP {status}），已自动跳过（UUID: {uuid}）。[/yellow]"
+                    )
+                else:
+                    defer_note = f"（第 {fail_cnt} 次，已延后重试）" if fail_cnt >= 2 else ""
+                    report(
+                        f"[yellow]接口异常（HTTP {status}，{res.get('contentType', '')}）| "
+                        f"返回摘要：{snippet or '<空>'}，已释放任务等待重试{defer_note}。[/yellow]"
+                    )
+                    need_retry = True
                 continue
 
             try:
@@ -319,17 +433,19 @@ def run_detail_backfill(
                 snippet = text.strip().replace("\n", " ")[:120]
                 report(
                     f"[yellow]返回内容非 JSON（HTTP 200，type={res.get('contentType', '')}，"
-                    f"摘要：{snippet or '<空>'}），可能会话失效或限流，已释放任务等待重试。[/yellow]"
+                    f"摘要：{snippet or '<空>'}），可能会话失效或限流，释放任务并降速重试。[/yellow]"
                 )
                 retry_uuids.append(uuid)
-                need_retry = True
+                soft_limit = True
                 continue
 
             if not isinstance(payload, dict) or payload.get("code") != 0:
                 code = payload.get("code") if isinstance(payload, dict) else "?"
-                report(f"[yellow]接口返回异常状态码（code={code}），已释放任务等待重试。[/yellow]")
+                report(
+                    f"[yellow]接口返回异常状态码（code={code}），释放任务并降速重试。[/yellow]"
+                )
                 retry_uuids.append(uuid)
-                need_retry = True
+                soft_limit = True
                 continue
 
             collector.active_category = str(row["category"])
@@ -373,9 +489,13 @@ def run_detail_backfill(
             state_db.release_detail_claims(owner, retry_uuids)
         if captcha_hit:
             return "captcha"
+        if backoff:
+            return "backoff"
+        if soft_limit:
+            return "soft_limit"
         if need_retry:
             return "retry"
-        return "backoff" if backoff else "ok"
+        return "ok"
 
     stop_requested = False
     aborted = False
@@ -432,6 +552,8 @@ def run_detail_backfill(
                         time.sleep(max(1.0, float(poll_interval)))
                         continue
 
+                    claim_renewed_at = time.monotonic()
+                    force_renew = False
                     pending_rows = []
                     absorbed_now = 0
                     for row in rows:
@@ -449,12 +571,33 @@ def run_detail_backfill(
                     for offset in range(0, len(pending_rows), batch_size):
                         if stop_requested or page.is_closed():
                             break
+                        # 仅在租约临近续期间隔或退避休眠后才续租，减少热路径 WAL 写锁竞争
+                        if force_renew or (
+                            time.monotonic() - claim_renewed_at >= CLAIM_RENEW_INTERVAL_SECONDS
+                        ):
+                            remaining_uuids = [str(r["uuid"]) for r in pending_rows[offset:]]
+                            if (
+                                state_db.renew_detail_claims(
+                                    owner,
+                                    remaining_uuids,
+                                    lease_seconds=CLAIM_LEASE_SECONDS,
+                                )
+                                < len(remaining_uuids)
+                            ):
+                                state_db.release_detail_claims(owner, remaining_uuids)
+                                processed_upto = len(pending_rows)
+                                break
+                            claim_renewed_at = time.monotonic()
+                            force_renew = False
+
                         chunk = pending_rows[offset : offset + batch_size]
                         if limit > 0:
                             chunk = chunk[: max(0, limit - fetched_count)]
                             if not chunk:
                                 break
+                        chunk_started = time.monotonic()
                         outcome = process_chunk(page, chunk)
+                        chunk_elapsed = time.monotonic() - chunk_started
                         processed_upto = offset + len(chunk)
                         maybe_touch()
                         elapsed_min = max((time.monotonic() - start_ts) / 60.0, 1e-6)
@@ -467,8 +610,14 @@ def run_detail_backfill(
                             if outcome == "captcha":
                                 captcha_aborted = True
                             break
-                        if outcome in ("retry", "backoff"):
+                        if outcome in ("retry", "soft_limit", "backoff"):
                             consecutive_failures += 1
+                            if outcome in ("backoff", "soft_limit"):
+                                new_cycle = pacer.on_throttle(
+                                    severe=(outcome == "backoff")
+                                )
+                            else:
+                                new_cycle = pacer.target_cycle
                             if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                                 report(
                                     f"[red]连续失败 {consecutive_failures} 次，本工作进程退出并释放剩余任务。[/red]"
@@ -476,17 +625,25 @@ def run_detail_backfill(
                                 stop_requested = True
                                 aborted = True
                                 break
-                            if outcome == "backoff":
-                                time.sleep(RATE_LIMIT_BACKOFF_SECONDS)
-                            else:
-                                time.sleep(min(25.0, 4.0 * consecutive_failures))
-                                if consecutive_failures == 2 and not page.is_closed():
-                                    open_origin(page)
+                            wait_s = _backoff_seconds(consecutive_failures, outcome)
+                            if outcome in ("backoff", "soft_limit"):
+                                report(
+                                    f"[yellow]第 {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES} 次退避："
+                                    f"等待 {wait_s:.0f}s，并将本节点节拍放缓至 {new_cycle:.2f}s/批。[/yellow]"
+                                )
+                            _sleep_with_heartbeat(
+                                wait_s, lambda: maybe_touch(force=True)
+                            )
+                            force_renew = True
+                            if consecutive_failures == 2 and not page.is_closed():
+                                open_origin(page)
                         else:
                             consecutive_failures = 0
+                            pacer.on_success(len(chunk))
                             if limit > 0 and fetched_count >= limit:
                                 break
-                            collector._sleep_interval(delay_min_s, delay_max_s)
+                            sleep_min, sleep_max = pacer.sleep_range(chunk_elapsed)
+                            collector._sleep_interval(sleep_min, sleep_max)
 
                     # 提前退出或达到上限时，立刻释放本批尚未处理的领取
                     if processed_upto < len(pending_rows):

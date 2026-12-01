@@ -27,7 +27,7 @@ from typing import Any, Iterator
 
 from miit_tenders.models import utc_now_iso
 
-from .socks_probe import ProbeResult, fetch_egress_ip
+from .socks_probe import DIRECT_IP_ECHO_URLS, IP_ECHO_URLS, ProbeResult, fetch_egress_ip
 from .vless import ProxyEndpoint
 from .xray_runtime import ensure_binary, version as xray_version
 
@@ -52,6 +52,7 @@ class EgressSlot:
     latency_ms: float = 0.0
     ok: bool = True
     error: str = ""
+    is_direct: bool = False
 
     @property
     def socks_url(self) -> str:
@@ -186,6 +187,7 @@ class EgressGateway:
                     socks_port=self.base_port + index,
                     http_port=self.base_port + HTTP_PORT_OFFSET + index,
                     link_key=endpoint.fingerprint_for_log,
+                    is_direct=bool(getattr(endpoint, "is_direct", False)),
                 )
             )
         return result
@@ -334,8 +336,9 @@ class EgressGateway:
 
         def _probe(slot: EgressSlot) -> EgressSlot:
             try:
+                urls = DIRECT_IP_ECHO_URLS if slot.is_direct else IP_ECHO_URLS
                 result: ProbeResult = fetch_egress_ip(
-                    "127.0.0.1", slot.socks_port, timeout=timeout
+                    "127.0.0.1", slot.socks_port, urls=urls, timeout=timeout
                 )
                 slot.egress_ip = result.ip
                 slot.latency_ms = round(result.latency_ms, 1)
@@ -434,7 +437,10 @@ class EgressGateway:
 
         def _probe(slot: EgressSlot) -> EgressSlot:
             try:
-                result = fetch_egress_ip("127.0.0.1", slot.socks_port, timeout=timeout)
+                urls = DIRECT_IP_ECHO_URLS if slot.is_direct else IP_ECHO_URLS
+                result = fetch_egress_ip(
+                    "127.0.0.1", slot.socks_port, urls=urls, timeout=timeout
+                )
                 slot.egress_ip = result.ip
                 slot.latency_ms = round(result.latency_ms, 1)
                 slot.ok = True

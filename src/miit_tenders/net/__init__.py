@@ -9,12 +9,14 @@ from .gateway import (
 )
 from .socks_probe import ProbeResult, SocksProbeError, fetch_egress_ip
 from .vless import (
+    DirectEndpoint,
     ProxyEndpoint,
     ShadowsocksEndpoint,
     VlessEndpoint,
     VlessParseError,
     load_links_file,
     merge_endpoints,
+    parse_direct_uri,
     parse_links,
     parse_proxy_uri,
     parse_ss_uri,
@@ -24,6 +26,7 @@ from .xray_runtime import XrayRuntimeError, ensure_binary, find_binary
 
 __all__ = [
     "DEFAULT_BASE_PORT",
+    "DirectEndpoint",
     "EgressGateway",
     "EgressSlot",
     "GatewayError",
@@ -39,6 +42,7 @@ __all__ = [
     "find_binary",
     "load_links_file",
     "merge_endpoints",
+    "parse_direct_uri",
     "parse_links",
     "parse_proxy_uri",
     "parse_ss_uri",

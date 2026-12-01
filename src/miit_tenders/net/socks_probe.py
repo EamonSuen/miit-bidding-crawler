@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import ssl
 import time
@@ -18,7 +19,17 @@ IP_ECHO_URLS: tuple[str, ...] = (
     "https://www.cloudflare.com/cdn-cgi/trace",
 )
 
+# 直连槽位优先使用国内回显站：在小火箭/Clash 规则分流模式下，国内站与目标站
+# txzbgl.miit.gov.cn 走同一条直连出口，才能准确探测到本机大陆 IP（而非代理 IP）。
+DIRECT_IP_ECHO_URLS: tuple[str, ...] = (
+    "https://myip.ipip.net",
+    "http://ip.3322.net",
+    "https://ddns.oray.com/checkip",
+    *IP_ECHO_URLS,
+)
+
 _JSON_IP_KEYS = ("ip", "origin", "query", "ip_addr")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
 class SocksProbeError(RuntimeError):
@@ -182,6 +193,9 @@ def _extract_ip(body: bytes, url: str) -> str:
         for line in text.splitlines():
             if line.startswith("ip="):
                 return line[3:].strip()
+    m = _IPV4_RE.search(text)
+    if m and _is_ipv4(m.group(0)):
+        return m.group(0)
     first = text.splitlines()[0].strip() if text else ""
     return first
 

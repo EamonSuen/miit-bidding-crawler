@@ -212,6 +212,8 @@ def test_old_database_is_upgraded_in_place(tmp_path: Path) -> None:
             "detail_claim_until",
             "detail_skipped_reason",
             "detail_skipped_at",
+            "detail_fail_count",
+            "detail_next_retry_at",
         } <= columns
         claimed = db.claim_details("w1", PAIRS, limit=5)
         assert [row["uuid"] for row in claimed] == ["u1"]
@@ -290,3 +292,82 @@ def test_legacy_detail_fetcher_triggers_concurrent_writer(tmp_path: Path) -> Non
         thread.start()
         assert db.detect_concurrent_writer(1.0) is True
         thread.join()
+
+
+def test_record_detail_failure_defers_and_auto_skips_poison_pill(tmp_path: Path) -> None:
+    """坏记录第 1 次立即释放给其他 IP 重试，第 2 次起延迟退避，超阈值自动跳过。"""
+    with StateDB(tmp_path / "state.db") as db:
+        _seed(db, 2)
+        first = db.claim_details("w1", PAIRS, limit=1)
+        bad_uuid = first[0]["uuid"]
+
+        # 第 1 次失败：不延迟，其他健康节点可立刻接手
+        cnt1, skipped1 = db.record_detail_failure("w1", bad_uuid, "HTTP 500", max_failures=3)
+        assert (cnt1, skipped1) == (1, False)
+        retry_rows = db.claim_details("w2", PAIRS, limit=2)
+        assert bad_uuid in {r["uuid"] for r in retry_rows}
+
+        # 第 2 次失败：写入退避时间，不再霸占队头
+        cnt2, skipped2 = db.record_detail_failure("w2", bad_uuid, "HTTP 500", max_failures=3)
+        assert (cnt2, skipped2) == (2, False)
+        db.release_detail_claims("w2")
+        after_defer = db.claim_details("w3", PAIRS, limit=5)
+        assert bad_uuid not in {r["uuid"] for r in after_defer}
+
+        # 第 3 次失败：达到阈值自动跳过
+        cnt3, skipped3 = db.record_detail_failure("w3", bad_uuid, "HTTP 500", max_failures=3)
+        assert (cnt3, skipped3) == (3, True)
+        done, pending, skipped = db.count_details_summary(PAIRS)
+        assert (done, pending, skipped) == (0, 2, 1)
+
+        # --retry-skipped 应同时清零失败计数与延迟时间
+        assert db.clear_detail_skips(PAIRS) == 1
+        db.release_detail_claims("w3")
+        reclaimed = db.claim_details("w4", PAIRS, limit=5)
+        assert bad_uuid in {r["uuid"] for r in reclaimed}
+
+
+def test_claim_details_uses_partial_index_without_temp_btree(tmp_path: Path) -> None:
+    """claim_details 单栏目与多栏目查询都应命中部分索引，避免大表排序产生临时 B-Tree。"""
+    with StateDB(tmp_path / "state.db") as db:
+        _seed(db, 5)
+        now = time.time()
+        single_plan = db.conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT uuid, category, subtype, title, publish_date, bid_id,
+                   bid_package_id, detail_file_path
+            FROM announcements
+            WHERE detail_fetched = 0
+              AND detail_skipped_reason = ''
+              AND (detail_claim_owner = '' OR detail_claim_until < ?)
+              AND detail_next_retry_at <= ?
+              AND ((category = ? AND subtype = ?))
+            ORDER BY publish_date DESC, first_seen_at ASC, uuid ASC
+            LIMIT 12
+            """,
+            [now, now, "award", "candidate_publicity"],
+        ).fetchall()
+        single_details = " ".join(str(r["detail"]) for r in single_plan)
+        assert "idx_announcements_claim_pair" in single_details
+        assert "TEMP B-TREE" not in single_details.upper()
+
+        multi_plan = db.conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT uuid, category, subtype, title, publish_date, bid_id,
+                   bid_package_id, detail_file_path
+            FROM announcements
+            WHERE detail_fetched = 0
+              AND detail_skipped_reason = ''
+              AND (detail_claim_owner = '' OR detail_claim_until < ?)
+              AND detail_next_retry_at <= ?
+              AND ((category = ? AND subtype = ?) OR (category = ? AND subtype = ?))
+            ORDER BY publish_date DESC, first_seen_at ASC, uuid ASC
+            LIMIT 12
+            """,
+            [now, now, "award", "candidate_publicity", "award", "result_publicity"],
+        ).fetchall()
+        multi_details = " ".join(str(r["detail"]) for r in multi_plan)
+        assert "idx_announcements_claim_order" in multi_details
+        assert "TEMP B-TREE" not in multi_details.upper()
