@@ -8,6 +8,16 @@ import sys
 from pathlib import Path
 
 from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from rich.table import Table
 
 from miit_crawler.cleaning import CleaningPipeline
@@ -285,13 +295,32 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "clean":
         pipeline = CleaningPipeline(cfg)
-        report = pipeline.run(
-            category=args.category,
-            subtype=args.subtype,
-            include_list_only=args.include_list_only,
-            export_xlsx=not args.no_xlsx,
-            export_parquet=not args.no_parquet,
-        )
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[bold cyan]{task.description}"),
+            BarColumn(bar_width=28),
+            TaskProgressColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            TextColumn("剩余"),
+            TimeRemainingColumn(),
+            console=console,
+            refresh_per_second=6,
+        ) as progress:
+            task_id = progress.add_task("结构化清洗", total=1)
+
+            def _on_clean_progress(done: int, total: int, stage: str) -> None:
+                progress.update(task_id, description=stage, total=max(total, 1), completed=done)
+
+            report = pipeline.run(
+                category=args.category,
+                subtype=args.subtype,
+                include_list_only=args.include_list_only,
+                export_xlsx=not args.no_xlsx,
+                export_parquet=not args.no_parquet,
+                progress_callback=_on_clean_progress,
+            )
+            progress.update(task_id, description="导出完成")
         table = Table(title="结构化清洗与导出结果")
         table.add_column("项目", style="cyan")
         table.add_column("数量", justify="right", style="green")

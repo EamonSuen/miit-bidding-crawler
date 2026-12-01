@@ -455,6 +455,28 @@ class StateDB:
         ).fetchone()
         return int(row["max_page"]) if row and row["max_page"] is not None else 0
 
+    def count_details_progress(
+        self, pairs: list[tuple[str, str]]
+    ) -> tuple[int, int]:
+        """统计指定 (category, subtype) 集合的 (已采详情数, 待采详情数)。"""
+        if not pairs:
+            return 0, 0
+        clauses = " OR ".join("(category = ? AND subtype = ?)" for _ in pairs)
+        params: list[Any] = []
+        for cat, sub in pairs:
+            params.extend([cat, sub])
+        row = self.conn.execute(
+            f"""
+            SELECT
+                COALESCE(SUM(CASE WHEN detail_fetched = 1 THEN 1 ELSE 0 END), 0) AS done_cnt,
+                COALESCE(SUM(CASE WHEN detail_fetched = 0 THEN 1 ELSE 0 END), 0) AS pending_cnt
+            FROM announcements
+            WHERE {clauses}
+            """,
+            params,
+        ).fetchone()
+        return int(row["done_cnt"]), int(row["pending_cnt"])
+
     def get_summary_stats(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """

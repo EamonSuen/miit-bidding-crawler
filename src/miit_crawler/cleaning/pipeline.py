@@ -6,7 +6,7 @@ import sqlite3
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from xml.etree import ElementTree as ET
 
 import openpyxl
@@ -88,6 +88,7 @@ class CleaningPipeline:
         export_xlsx: bool = True,
         export_parquet: bool = True,
         max_xlsx_rows: int = 100_000,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> CleaningReport:
         announcements: list[StructuredAnnouncement] = []
         candidates: list[AwardCandidateRecord] = []
@@ -96,9 +97,16 @@ class CleaningPipeline:
         seen_uuids: set[str] = set()
 
         # 1. 遍历所有已落盘的详情 JSON
-        for detail_path in self.raw_store.iter_detail_files(category=category, subtype=subtype):
+        detail_files = list(self.raw_store.iter_detail_files(category=category, subtype=subtype))
+        total_files = len(detail_files)
+        if progress_callback:
+            progress_callback(0, total_files, "解析公告")
+
+        for idx, detail_path in enumerate(detail_files, start=1):
             record = self.raw_store.load_detail(detail_path)
             if not record.uuid or record.uuid in seen_uuids:
+                if progress_callback and (idx % 20 == 0 or idx == total_files):
+                    progress_callback(idx, total_files, "解析公告")
                 continue
             seen_uuids.add(record.uuid)
 
@@ -119,6 +127,9 @@ class CleaningPipeline:
                 announcements.append(main_rec)
                 related_rows.extend(rels)
                 attachments.extend(atts)
+
+            if progress_callback and (idx % 20 == 0 or idx == total_files):
+                progress_callback(idx, total_files, "解析公告")
 
         # 2. 可选：将仅完成列表采集、尚未拉取详情的记录也纳入主表
         if include_list_only and self.config.state_db_path.exists():
