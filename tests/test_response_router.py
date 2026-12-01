@@ -89,6 +89,7 @@ def test_route_detail_and_related_and_list() -> None:
     assert res_list.kind == "list"
     assert res_list.total_count == 119910
     assert res_list.page_num == 1
+    assert res_list.page_size == 15
     assert len(res_list.list_items) == 1
     assert res_list.list_items[0].uuid == "item-1"
     assert res_list.list_items[0].publish_date == "2026-12-01"

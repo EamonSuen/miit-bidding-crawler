@@ -29,6 +29,12 @@ from miit_crawler.storage import RawStore, StateDB
 from miit_crawler.storage.state_db import compute_filter_hash
 
 from .captcha_guard import CaptchaGuard
+from .list_limit import (
+    DEFAULT_SITE_LIMIT,
+    LIST_LIMIT_URL_PATTERNS,
+    MAX_LIST_LIMIT,
+    rewrite_limit_body,
+)
 from .response_router import ParsedResponse, ResponseRouter, _normalize_short_date
 
 logger = logging.getLogger(__name__)
@@ -52,6 +58,7 @@ class BrowserCollector:
         profile_name: str = "default",
         window_position: tuple[int, int] | None = None,
         window_size: tuple[int, int] = (960, 820),
+        list_limit: int = 0,
     ) -> None:
         self.config = config
         self.config.ensure_dirs()
@@ -60,6 +67,10 @@ class BrowserCollector:
         self.profile_name = profile_name.strip() or "default"
         self.window_position = window_position
         self.window_size = window_size
+        # 实验性：改写列表请求单页条数；0 表示保持站点前端固定的 15 条
+        self.list_limit = max(0, min(list_limit, MAX_LIST_LIMIT))
+        self._list_limit_context: Any = None
+        self._list_limit_checked = False
         self.raw_store = RawStore(config.raw_dir)
         self.state_db = StateDB(config.state_db_path)
         self.router = ResponseRouter(config)
@@ -86,6 +97,7 @@ class BrowserCollector:
             "details_saved": 0,
             "related_saved": 0,
             "captchas_waited": 0,
+            "list_limit_effective": 0,
         }
 
     def close(self) -> None:
@@ -131,6 +143,68 @@ class BrowserCollector:
                 )
         return playwright.chromium.launch_persistent_context(**launch_kwargs)
 
+    # ------------------------------------------------------------------
+    # 实验性：列表单页条数改写（不涉及验证码）
+    # ------------------------------------------------------------------
+    def _install_list_limit_route(self, context: Any) -> None:
+        """在上下文级别改写列表请求的 limit，使同样的数据量需要更少的分页请求。"""
+        if self.list_limit <= 0:
+            return
+        self._list_limit_context = context
+        for pattern in LIST_LIMIT_URL_PATTERNS:
+            context.route(pattern, self._on_list_route)
+        self.console.print(
+            f"[cyan]已启用实验性单页条数改写：列表请求 limit -> {self.list_limit}"
+            f"（站点默认 {DEFAULT_SITE_LIMIT}）。服务端若不采纳，会在首页响应后自动回退。[/cyan]"
+        )
+
+    def _on_list_route(self, route: Any) -> None:
+        rewritten = None
+        headers = None
+        try:
+            request = route.request
+            rewritten = rewrite_limit_body(request.post_data, self.list_limit)
+            if rewritten is not None:
+                # 请求体长度变化时避免沿用旧的 content-length
+                headers = {
+                    k: v for k, v in request.headers.items() if k.lower() != "content-length"
+                }
+        except Exception:
+            rewritten = None
+        if rewritten is None:
+            route.continue_()
+        else:
+            route.continue_(post_data=rewritten, headers=headers)
+
+    def _verify_list_limit(self, parsed: ParsedResponse) -> None:
+        """以服务端返回的 pageSize 为准校验改写是否生效，不生效则立即停止改写。"""
+        if self.list_limit <= 0 or self._list_limit_checked:
+            return
+        if not parsed.page_size:
+            return
+        self._list_limit_checked = True
+        if parsed.page_size >= self.list_limit:
+            self.session_stats["list_limit_effective"] = parsed.page_size
+            self.console.print(
+                f"[green]服务端已采纳单页 {parsed.page_size} 条，"
+                "同样的数据量所需翻页（及滑块）次数相应减少。[/green]"
+            )
+            return
+        self.console.print(
+            f"[yellow]服务端未采纳 {self.list_limit} 条/页（实际返回 {parsed.page_size}），"
+            "已自动停止改写并恢复站点默认分页。[/yellow]"
+        )
+        self.session_stats["list_limit_effective"] = parsed.page_size
+        self.list_limit = 0
+        context = self._list_limit_context
+        if context is None:
+            return
+        for pattern in LIST_LIMIT_URL_PATTERNS:
+            try:
+                context.unroute(pattern)
+            except Exception:
+                pass
+
     def _attach_response_listener(self, page: Any) -> None:
         def on_response(response: Any) -> None:
             url = response.url
@@ -172,6 +246,8 @@ class BrowserCollector:
             # 在门户首页 (#/gateway) 的预览列表不写入正式分页断点
             if parsed.kind == "list" and "/gateway/list" not in page.url:
                 return
+            if parsed.kind == "list":
+                self._verify_list_limit(parsed)
             self._handle_parsed_response(parsed, request_body=request_body)
 
         page.on("response", on_response)
@@ -372,6 +448,7 @@ class BrowserCollector:
                 f"{', '.join(s.label for s in specs)}\n"
                 f"时间范围：{start_date or '不限'} ~ {end_date or '不限'} | "
                 f"每子栏目最多页数：{pages_label} | 自动采集本页详情：{'是' if fetch_details else '否'}\n"
+                f"单页请求条数：{self._list_limit_label()}\n"
                 "合规说明：每次切换栏目或翻页触发滑块验证码时，脚本都会自动暂停等待您手动完成。",
                 title=f"MIIT 招投标平台人机协同采集 [{self.profile_name}]",
                 border_style="green",
@@ -380,6 +457,7 @@ class BrowserCollector:
 
         with sync_playwright() as pw:
             context = self._launch_context(pw)
+            self._install_list_limit_route(context)
             page = context.pages[0] if context.pages else context.new_page()
             self._attach_response_listener(page)
 
@@ -1254,7 +1332,11 @@ class BrowserCollector:
         )
 
         # 查找页面中的公告条目行（兼容 ul/li 或 div 列表结构）
-        row_count = len(current_items) if current_items else self.config.page_size
+        row_count = (
+            len(current_items)
+            if current_items
+            else (self.list_limit or self.config.page_size)
+        )
         for idx in range(row_count):
             expected_item = current_items[idx] if idx < len(current_items) else None
             if expected_item and self.state_db.is_detail_fetched(expected_item.uuid):
@@ -1369,11 +1451,20 @@ class BrowserCollector:
     def _polite_sleep(min_s: float, max_s: float) -> None:
         time.sleep(random.uniform(min_s, max_s))
 
+    def _list_limit_label(self) -> str:
+        effective = self.session_stats.get("list_limit_effective") or 0
+        if effective:
+            return f"{effective} 条（服务端实际返回）"
+        if self.list_limit <= 0:
+            return f"站点默认 {DEFAULT_SITE_LIMIT} 条"
+        return f"实验性改写为 {self.list_limit} 条（待服务端确认）"
+
     def _print_session_summary(self) -> None:
         table = Table(title="本次采集会话汇总")
         table.add_column("指标", style="cyan")
         table.add_column("数量", justify="right", style="green")
         table.add_row("捕获列表页数", str(self.session_stats["list_pages"]))
+        table.add_row("单页请求条数", self._list_limit_label())
         table.add_row("新增索引条数", str(self.session_stats["new_items"]))
         table.add_row("保存详情条数", str(self.session_stats["details_saved"]))
         table.add_row("关联公告条数", str(self.session_stats["related_saved"]))
