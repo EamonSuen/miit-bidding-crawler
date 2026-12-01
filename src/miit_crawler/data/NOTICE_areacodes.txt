@@ -1,0 +1,9 @@
+Administrative Division Codes Dataset Notice
+=============================================
+
+File: areacodes_result.csv
+Source: https://github.com/yescallop/areacodes (result.csv)
+Description: PRC administrative division codes above county level (1981-2025)
+             and historical-to-current code transition mappings (GB/T 2260).
+License: CC0 1.0 Universal (Public Domain Dedication)
+         https://creativecommons.org/publicdomain/zero/1.0/

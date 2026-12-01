@@ -182,7 +182,10 @@ bash scripts/04_clean_and_export.sh    # 清洗并导出结构化数据
 - `structured_announcements.xlsx`（多工作表汇总簿）
 
 ### 核心字段
-- **公告主表 (`announcements`)**：`uuid`、`category`（`award`/`bid`）、`subtype`、`subtype_label`、`bid_id`、`bid_package_id`、`title`、`publish_date`、`sign_date`、`project_name`、`project_code`、`operator_group`（中国移动/中国联通/中国电信/中国铁塔/中国广电/其他）、`province`、`tenderee`（招标人）、`agency`（招标代理机构）、`supervisor`（行政监督部门）、`publicity_start_date` / `publicity_end_date`、`candidate_count`、`first_candidate_name`、`first_candidate_amount_excl_tax_yuan`、`first_candidate_amount_incl_tax_yuan`、`objection_contact` / `objection_phone` / `objection_email`、`bid_method`、`budget_amount_yuan`、`doc_acquire_start` / `doc_acquire_end`、`bid_deadline`、`bid_opening_time`、**`full_text`（完整公告纯文本）**、`parse_warnings`。
+- **公告主表 (`announcements`)**：
+  - 基础标识：`uuid`、`category`（`award`/`bid`）、`subtype`、`subtype_label`、`bid_id`、`bid_package_id`、`title`、`publish_date`、`sign_date`、`project_name`、`project_code`、`operator_group`（中国移动/中国联通/中国电信/中国铁塔/中国广电/其他）
+  - **高精度 GB/T 2260 行政区划（内置 [yescallop/areacodes](https://github.com/yescallop/areacodes) 1981～2025 历史与现行全量代码表）**：`province`、`province_code`、`city`、`city_code`、`county`、`county_code`、`adcode`（最精细层级的现行 6 位国标码，自动将撤县设区等历史区划映射至现行代码）、`region_level`（`县级` / `地级` / `省级` / `集团/全国` / `未知`）、`region_match_source`
+  - 主体与中标/招标核心字段：`tenderee`（招标人）、`agency`（招标代理机构）、`supervisor`（行政监督部门）、`publicity_start_date` / `publicity_end_date`、`candidate_count`、`first_candidate_name`、`first_candidate_amount_excl_tax_yuan`、`first_candidate_amount_incl_tax_yuan`、`objection_contact` / `objection_phone` / `objection_email`、`bid_method`、`budget_amount_yuan`、`doc_acquire_start` / `doc_acquire_end`、`bid_deadline`、`bid_opening_time`、**`full_text`（完整公告纯文本）**、`parse_warnings`。
 - **中标候选人/中标人明细表 (`award_candidates`)**：通过 `announcement_uuid` 与主表一对多关联，融合官方 `otherInfos` 与正文解析，包含 `lot_name`（标段/标包号）、`rank`（名次）、`candidate_name`、`bid_amount_excl_tax_yuan`（不含税报价，统一折算元）、`tax_rate`、`tax_amount_yuan`、`bid_amount_incl_tax_yuan`（含税报价，元）、`discount_rate`、`share_ratio`（中标份额）、`contract_amount_yuan`、`quality`、`delivery_period`、`evaluation_status`、`project_manager`、`qualification`。
 
 ---
@@ -203,6 +206,7 @@ bash scripts/04_clean_and_export.sh    # 清洗并导出结构化数据
 
 ---
 
-## 七、开源协议
+## 七、开源协议与致谢
 
-本项目基于 [MIT License](LICENSE) 开源，仅供学习交流与合规数据整理使用。请严格遵守目标站点的访问频率限制与相关法律法规。
+- 本项目基于 [MIT License](LICENSE) 开源，仅供学习交流与合规数据整理使用。请严格遵守目标站点的访问频率限制与相关法律法规。
+- 行政区划解析引擎内置的 1981～2025 年 GB/T 2260 县级以上行政区划及历史沿革映射数据源自开源项目 [yescallop/areacodes](https://github.com/yescallop/areacodes)（[CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)）。

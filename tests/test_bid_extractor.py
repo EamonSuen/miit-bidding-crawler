@@ -30,7 +30,9 @@ def test_extract_bid_bulletin() -> None:
     assert main.category == "bid"
     assert main.subtype_label == "招标公告"
     assert main.operator_group == "中国电信"
-    assert main.province == "江苏"
+    assert main.province == "江苏省"
+    assert main.province_code == "320000"
+    assert main.adcode == "320000"
     assert main.project_code == "JSCT-2026-888"
     assert main.bid_method == "公开招标"
     assert main.budget_amount_yuan == 18500000.0

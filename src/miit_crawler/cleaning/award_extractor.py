@@ -18,13 +18,13 @@ from .html_parser import ParsedHtmlDocument, parse_announcement_html
 from .normalizers import (
     clean_text,
     detect_operator_group,
-    detect_province,
     normalize_date,
     parse_chinese_rank,
     parse_date_range,
     parse_money_to_yuan,
     parse_percentage,
 )
+from .region_resolver import get_default_region_resolver
 
 SUBTYPE_LABELS = {
     "candidate_publicity": "中标候选人公示",
@@ -659,7 +659,13 @@ def extract_award_announcement(
     )[0] if candidates else None
 
     operator_group = detect_operator_group(tenderee, title, project_name, text[:300])
-    province = detect_province(tenderee, title, project_name, supervisor, text[:300])
+    region = get_default_region_resolver().resolve(
+        title=title,
+        project_name=project_name,
+        tenderee=tenderee,
+        supervisor=supervisor,
+        plain_text=text,
+    )
 
     main_rec = StructuredAnnouncement(
         uuid=record.uuid,
@@ -674,7 +680,15 @@ def extract_award_announcement(
         project_name=project_name,
         project_code=project_code,
         operator_group=operator_group,
-        province=province,
+        province=region.province,
+        province_code=region.province_code,
+        city=region.city,
+        city_code=region.city_code,
+        county=region.county,
+        county_code=region.county_code,
+        adcode=region.adcode,
+        region_level=region.region_level,
+        region_match_source=region.match_source,
         tenderee=tenderee,
         agency=agency,
         supervisor=supervisor,

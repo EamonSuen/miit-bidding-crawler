@@ -26,6 +26,7 @@ logs/*
 *.sqlite
 *.sqlite3
 *.csv
+!src/miit_crawler/data/areacodes_result.csv
 *.parquet
 *.xlsx
 *.jsonl

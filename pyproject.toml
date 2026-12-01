@@ -29,6 +29,7 @@ miit-crawler = "miit_crawler.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/miit_crawler"]
+artifacts = ["src/miit_crawler/data/*.csv", "src/miit_crawler/data/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -24,7 +24,8 @@ from miit_crawler.storage import RawStore, StateDB
 
 from .award_extractor import extract_award_announcement
 from .bid_extractor import extract_bid_announcement
-from .normalizers import detect_operator_group, detect_province, normalize_date
+from .normalizers import detect_operator_group, normalize_date
+from .region_resolver import get_default_region_resolver
 
 AWARD_SUBTYPES = {"candidate_publicity", "result_publicity", "performance_publicity"}
 
@@ -129,6 +130,7 @@ class CleaningPipeline:
                         continue
                     seen_uuids.add(uid)
                     title = str(row.get("title") or "")
+                    reg = get_default_region_resolver().resolve(title=title)
                     announcements.append(
                         StructuredAnnouncement(
                             uuid=uid,
@@ -139,7 +141,15 @@ class CleaningPipeline:
                             bid_id=str(row.get("bid_id") or ""),
                             bid_package_id=str(row.get("bid_package_id") or ""),
                             operator_group=detect_operator_group(title),
-                            province=detect_province(title),
+                            province=reg.province,
+                            province_code=reg.province_code,
+                            city=reg.city,
+                            city_code=reg.city_code,
+                            county=reg.county,
+                            county_code=reg.county_code,
+                            adcode=reg.adcode,
+                            region_level=reg.region_level,
+                            region_match_source=reg.match_source,
                             parse_warnings='["list_only_no_detail"]',
                         )
                     )
@@ -248,7 +258,7 @@ class CleaningPipeline:
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_clean_ann_op_prov "
-                    "ON announcements (operator_group, province)"
+                    "ON announcements (operator_group, province_code, city_code, adcode)"
                 )
             if not df_cand.empty:
                 conn.execute(

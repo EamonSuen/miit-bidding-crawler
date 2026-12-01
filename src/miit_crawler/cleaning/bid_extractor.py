@@ -17,12 +17,12 @@ from .html_parser import parse_announcement_html
 from .normalizers import (
     clean_text,
     detect_operator_group,
-    detect_province,
     normalize_date,
     normalize_datetime,
     parse_date_range,
     parse_money_to_yuan,
 )
+from .region_resolver import get_default_region_resolver
 
 BID_SUBTYPE_LABELS = {
     "bid_bulletin": "招标公告",
@@ -154,7 +154,13 @@ def extract_bid_announcement(
         warnings.append("missing_tenderee")
 
     operator_group = detect_operator_group(tenderee, title, project_name, text[:300])
-    province = detect_province(tenderee, title, project_name, supervisor, text[:300])
+    region = get_default_region_resolver().resolve(
+        title=title,
+        project_name=project_name,
+        tenderee=tenderee,
+        supervisor=supervisor,
+        plain_text=text,
+    )
 
     main_rec = StructuredAnnouncement(
         uuid=record.uuid,
@@ -169,7 +175,15 @@ def extract_bid_announcement(
         project_name=project_name,
         project_code=project_code,
         operator_group=operator_group,
-        province=province,
+        province=region.province,
+        province_code=region.province_code,
+        city=region.city,
+        city_code=region.city_code,
+        county=region.county,
+        county_code=region.county_code,
+        adcode=region.adcode,
+        region_level=region.region_level,
+        region_match_source=region.match_source,
         tenderee=tenderee,
         agency=agency,
         supervisor=supervisor,

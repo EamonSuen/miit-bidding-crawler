@@ -84,7 +84,9 @@ def test_extract_paragraph_award() -> None:
     main, cands, rels, _ = extract_award_announcement(raw, raw_detail_path="raw/a.json")
 
     assert main.operator_group == "中国联通"
-    assert main.province == "福建"
+    assert main.province == "福建省"
+    assert main.province_code == "350000"
+    assert main.adcode == "350000"
     assert main.project_code == "FJLT-2026-001"
     assert main.tenderee == "中国联合网络通信有限公司福建省分公司"
     assert main.agency == "福建省邮电规划设计院有限公司"
@@ -124,7 +126,8 @@ def test_extract_table_award() -> None:
     )
     main, cands, _, _ = extract_award_announcement(raw)
     assert main.operator_group == "中国移动"
-    assert main.province == "广东"
+    assert main.province == "广东省"
+    assert main.adcode == "440000"
     assert len(cands) == 2
     assert cands[0].lot_name == "标包1：广州机房"
     assert cands[1].lot_name == "标包1：广州机房"
@@ -144,7 +147,8 @@ def test_extract_single_winner_result() -> None:
     )
     main, cands, _, _ = extract_award_announcement(raw)
     assert main.operator_group == "中国铁塔"
-    assert main.province == "甘肃"
+    assert main.province == "甘肃省"
+    assert main.adcode == "620000"
     assert main.candidate_count == 1
     assert cands[0].candidate_name == "甘肃通信工程监理有限公司"
     assert cands[0].bid_amount_incl_tax_yuan == 885000.0
