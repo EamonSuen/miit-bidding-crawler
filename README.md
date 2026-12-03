@@ -4,6 +4,27 @@
 
 > 提示：列表翻页时的滑块验证需在弹出的浏览器窗口中手动完成，请保持单窗口翻页；随时按 `Ctrl+C` 可中断并自动保留断点。
 
+## 数据下载与引用
+
+- **GitHub Release** [`data-2026-12-03`](https://github.com/EamonSuen/miit-tenders/releases/tag/data-2026-12-03)。公开附件为 [`miit-telecom-procurement-raw-2026-12-03.tar.zst`](https://github.com/EamonSuen/miit-tenders/releases/download/data-2026-12-03/miit-telecom-procurement-raw-2026-12-03.tar.zst)（约 769 MB）。
+- **Zenodo DOI** [`10.5281/zenodo.24788563`](https://doi.org/10.5281/zenodo.24788563) 已预留，Zenodo 记录发布后生效。
+
+归档中的公告发布日期为 **2011-11-05 至 2026-12-02**，其中 47 份详情的发布日期为空或无法解析。原始文件采集于 **2026-12-01 至 2026-12-03**（UTC+8）。压缩包保留原始 JSON 和 JSONL 的内容及目录结构，作为 Release 附件分发。
+
+| 压缩包内目录 | 文件内容 |
+| --- | --- |
+| `details/` | 373,013 份公告详情 JSON，按六个栏目和 UUID 前缀分目录存放 |
+| `lists/` | 6 份列表响应 JSONL，每个栏目一份 |
+| `dictionaries/` | 3 份接口字典快照 JSON |
+
+安装 `zstd` 后，在下载目录执行以下命令，将附件解压到一个新目录。
+
+```bash
+mkdir miit-raw-snapshot && zstd -dc miit-telecom-procurement-raw-2026-12-03.tar.zst | tar -xf - -C miit-raw-snapshot
+```
+
+附件 SHA-256 为 `86580e2299a29bad4653ec9047a4e7f817a69a90388fdff771259dc78219fcd9`。
+
 ---
 
 ## 一、环境准备
@@ -290,5 +311,5 @@ uv build --wheel
 
 ## 六、开源协议与致谢
 
-- 项目代码采用 [MIT License](LICENSE)。采集数据保存在本地，数据发布范围和许可须根据公告来源与内容另行确定。
+- 项目代码采用 [MIT License](LICENSE)。公告数据的使用和再分发许可须根据公告来源与内容另行确定。
 - 行政区划映射数据源自开源项目 [yescallop/areacodes](https://github.com/yescallop/areacodes)（[CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)）。
