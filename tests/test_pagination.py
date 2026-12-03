@@ -6,10 +6,15 @@ from miit_tenders.cli import build_parser
 from miit_tenders.collector.pagination import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
+    apply_list_override,
     apply_page_size,
     dom_ready_timeout_ms,
+    is_list_endpoint_url,
+    is_stream_constraints_error,
     list_load_timeout,
     list_only_page_delay,
+    next_split_page_size,
+    sub_pages_for_range,
     transition_wait_timeout,
 )
 
@@ -88,3 +93,40 @@ def test_cli_defaults_and_page_size_alias() -> None:
     args_legacy = parser.parse_args(["assist", "--list-limit", "200"])
     assert args_new.page_size == 200
     assert args_legacy.page_size == 200
+
+
+def test_stream_constraints_and_split_helpers() -> None:
+    err = (
+        "Could not read JSON: String length (5046272) exceeds the maximum length (5000000); "
+        "nested exception is com.fasterxml.jackson.core.exc.StreamConstraintsException: "
+        "String length (5046272) exceeds the maximum length (5000000)"
+    )
+    assert is_stream_constraints_error(err) is True
+    assert is_stream_constraints_error("String length (5046272) exceeds the maximum length (5000000)") is True
+    assert is_stream_constraints_error("normal error") is False
+
+    assert is_list_endpoint_url("https://txzbgl.miit.gov.cn/zbtb/gateway/gatewayPublicity/bidBulletinList") is True
+    assert is_list_endpoint_url("https://txzbgl.miit.gov.cn/zbtb/gateway/gatewayExpert/getBidInformationList?x=1") is True
+    assert is_list_endpoint_url("https://txzbgl.miit.gov.cn/zbtb/gateway/gatewayPublicity/bidBulletinListDoor") is False
+
+    # 1000 沿最大真因数链拆分，保证每个子页严格对齐原偏移
+    chain = []
+    cur: int | None = 1000
+    while cur is not None:
+        chain.append(cur)
+        cur = next_split_page_size(cur)
+    assert chain == [1000, 500, 250, 125, 25, 5, 1]
+    assert next_split_page_size(15) == 5
+
+    # 第 35 页 [34000, 35000) 拆成 500 条/页应对应第 69、70 页
+    assert sub_pages_for_range(34_000, 35_000, 500) == [69, 70]
+    assert sub_pages_for_range(34_500, 35_000, 250) == [139, 140]
+
+    # apply_list_override 同时改写 page 与 limit，保留 code/token
+    raw = json.dumps({"page": 1, "limit": 15, "code": "abc==", "token": "xyz", "bulletinType": "22"})
+    out = apply_list_override(raw, 500, page_num=69)
+    assert out is not None
+    parsed = json.loads(out)
+    assert parsed["page"] == 69
+    assert parsed["limit"] == 500
+    assert parsed["code"] == "abc==" and parsed["token"] == "xyz"

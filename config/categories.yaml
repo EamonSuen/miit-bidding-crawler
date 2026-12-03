@@ -27,9 +27,9 @@ categories:
           - "/zbtb/gateway/gatewayPublicity/bidPublicityInfo"
       performance_publicity:
         label: "中标业绩公示"
-        detail_route: "/gateway/performancePublicityDetail"
+        detail_route: "/gateway/achievementPublicityDetail"
         known_detail_endpoints:
-          - "/zbtb/gateway/gatewayPublicity/bidPublicityInfo"
+          - "/zbtb/gateway/gatewayExpert/getAchieveDetail"
 
   bid:
     name: "招标信息"
@@ -69,6 +69,7 @@ endpoints:
   ignore:
     - "/zbtb/gateway/gatewayPublicity/publicityScroll"
     - "/zbtb/gateway/gatewayPublicity/publicityList"
+    - "/zbtb/gateway/gatewayPublicity/bidPublicityListDoor"
     - "/zbtb/gateway/gatewayPublicity/bidBulletinListDoor"
     - "/zbtb/gateway/gatewayExpert/getExpertWarehousingList"
 

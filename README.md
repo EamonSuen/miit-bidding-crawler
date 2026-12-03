@@ -15,7 +15,7 @@ git clone https://github.com/EamonSuen/miit-tenders.git
 cd miit-tenders
 ```
 
-使用 `uv` 创建 Python 3.12 虚拟环境并安装依赖：
+项目支持 Python 3.11 及以上版本。以下命令使用 `uv` 创建 Python 3.12 环境：
 
 ```bash
 uv venv --python 3.12
@@ -37,7 +37,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 ```bash
 # ===== 一、中标信息 =====
 # 顺序采集中标全部 3 类（中标候选人公示 -> 中标结果公示 -> 中标业绩公示）
-.venv/bin/miit-tenders assist --target award --list-only --max-pages 0
+.venv/bin/miit-tenders assist --target award --list-only --page-size 1000 --max-pages 0
 
 # 1) 中标候选人公示
 .venv/bin/miit-tenders assist --target candidate_publicity --list-only --max-pages 0
@@ -77,9 +77,8 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/miit-tenders assist --target bid_bulletin --list-only --page-size 500 --max-pages 0
 ```
 
-- **动态适配**：修改 `--page-size` 后，列表响应超时、DOM 等待超时、翻页间隔与末页判定会自动按页大小缩放；切换页大小时，断点按**已覆盖记录数**自动换算页码，不会跳空漏采。
+- **断点续采**：切换页大小时，程序按已覆盖的记录范围换算续采起点。遇到服务端响应体超限时，程序缩小页大小并分段重试，仍超限的最小分片会记录为跳过。
 - **服务端为准**：若服务端实际返回的 `pageSize` 小于请求值，程序会自动同步为服务端返回的值继续运行。
-- **修改上限常量**：当前客户端上限为 `1000`（定义在 `src/miit_tenders/collector/pagination.py` 的 `MAX_PAGE_SIZE`），如需调整该上限可直接修改此常量。
 
 #### 按发布日期分段采集
 
@@ -90,7 +89,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 ### 步骤 2（终端 2，与步骤 1 同时运行）：同步拉取公告全文
 
-在另一个终端中启动 `details --follow`，默认串行、请求间隔 `0.8`～`1.2` 秒，边翻页边自动补齐全部公告正文：
+在另一个终端中启动 `details --follow`，边翻页边补齐公告正文。基准设置为串行、请求间隔 `0.8`～`1.2` 秒，运行中会按服务端响应调整节奏。仅需补采当前队列时，可省略 `--follow` 并保留 `--limit 0`。
 
 ```bash
 # 持续监听并拉取全部新增公告全文（推荐，可配合终端 1 任意栏目）
@@ -111,10 +110,10 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 #### 多 IP 并行全文补采（可选，`--links`）
 
-站点对同一出口 IP 的并发请求容易出现验证冲突与限流。把若干条 VLESS 链接写进一个文本文件（每行一条，`#` 开头为注释），每条链路承担一个补采进程：
+出口链接文件支持 VLESS（`vless://`）和 Shadowsocks（`ss://`），每行一条，`#` 开头为注释。
 
 ```bash
-# links.txt 放在项目根目录，每行一条 vless:// 链接（该文件已被 .gitignore 忽略）
+# links.txt 可放在项目根目录，文件已被 .gitignore 忽略
 .venv/bin/miit-tenders details --target all --limit 0 --follow --links links.txt
 
 # 也可以省略 --links：自动读取 ./links.txt 或 ./config/links.txt
@@ -123,20 +122,16 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 - 自动用 `tools/xray/xray` 起一个多端口出口网关（首次缺失会自动下载），每条链路对应独立的 SOCKS5 端口（默认 `21000` 起，HTTP 端口为 `+1000`）；启动后逐条探测出口 IP，只把可用链路投入采集。
 - 每条可用链路拉起一个 `details` 工作进程，各自使用独立浏览器配置目录与出口 IP；`--workers N` 可只启用其中 N 条。
-- **下载前**：工作进程通过 SQLite 原子领取任务（`claim_details` + 租约），同一条公告同一时刻只属于一个进程；领取后先看 `data/raw/details/` 是否已有同 UUID 文件，已有则直接补标记、不再联网。
+- **下载前**：多个工作进程通过 SQLite 原子领取任务并持有租约。程序按 `(category, subtype, uuid)` 识别公告，发现该栏目已有对应文件时直接更新状态。
 - **下载后**：落盘与标记一次完成；接口未返回正文、服务端 5MB 超限等记录写入**持久跳过**标记，后续运行与其他进程都不会重复下载（`--retry-skipped` 可重置）。
 - **异常恢复**：Ctrl+C 或进程崩溃会释放/过期租约，任务自动回到队列；`--reconcile` 可做一次全量对账，修复「库标记已采但文件缺失」与「文件已存在但库未标记」。
 - `--keep-gateway` 在补采结束后保留网关，供其他程序继续复用；不加时网关随本次补采一起启动/停止，链接集合变化会自动按新链接重启。
 
-#### 任务是怎么分到各 IP 的
+#### 补采队列与恢复
 
-不是按 IP 切成固定区间，而是「共享队列 + 领取租约」：
-
-- 所有工作进程从同一个 SQLite 队列领取，排序为「发布时间新 → 旧」，谁先空出谁先领；
-- 单次最多领 `max(并发×4, 20)` 条，逐小批处理，处理完再领下一批，所以快的 IP 自然多干、慢的少干，不会出现某个 IP 分到的全是最慢的公告；
-- 领取即写租约（900 秒，每次请求前续租），其他进程拿不到同一条；进程崩溃后租约过期（15 分钟）自动回到队列；
-- `--limit N` 时按进程数平均分（余数给排在前面的进程）作为各进程上限，总量仍以 N 为准；
-- 重复下载由三层拦截：领取时排除已采/已跳过/被他人持有；落盘前检查 `data/raw/details/` 是否已有同 UUID 文件；失败记录写持久跳过标记。
+- 工作进程按发布时间从新到旧分批领取任务。多进程模式的领取租约为 300 秒，进程异常退出后，未完成任务可在租约到期后重新领取。
+- 临时失败的任务按退避时间重试。持续失败或服务端明确拒绝返回的记录会标记跳过，可用 `--retry-skipped` 重新尝试。
+- 独立直连补采可用 `--direct`。并行补采可用 `--with-direct` 加入本机直连节点。只剩单个工作节点时默认自动调整并发与节奏，可用 `--no-solo-boost` 关闭。
 
 网关也可单独启动，给任意程序做 IP 分流：
 
@@ -171,6 +166,8 @@ export ALL_PROXY=socks5h://127.0.0.1:21001          # 或改用 HTTP 代理 127.
 # 数据量较大时跳过 Excel 生成以提速
 .venv/bin/miit-tenders clean --no-xlsx
 ```
+
+每次清洗都向同一个 `data/processed/` 写入结果。按栏目清洗会重写本次生成的同名文件，如需保留全量结果，请先另存。遇到历史详情归错栏目时，全量清洗会根据原始响应的公告类型校正归类。
 
 ### 查看采集进度（`status`）
 
@@ -221,13 +218,17 @@ export ALL_PROXY=socks5h://127.0.0.1:21001          # 或改用 HTTP 代理 127.
 | `--channel NAME` | `chrome` | 浏览器通道（`chrome` / `chromium`） |
 | `--profile-name NAME` | `details-worker` | 独立浏览器配置目录名（与步骤 1 隔离，避免目录锁冲突） |
 | `--proxy URL` | 空 | 单进程出口代理，如 `socks5://127.0.0.1:21000` |
-| `--links PATH` | 自动找 `links.txt` | VLESS 链接文件：自动启动出口网关并按链路数多进程并行 |
-| `--link URI` | 空 | 直接给出一条 VLESS 链接，可重复传入（与 `--links` 等价） |
+| `--links PATH` | 自动发现链接文件 | VLESS 或 Shadowsocks 链接文件，启动出口网关供多个进程使用 |
+| `--link URI` | 空 | 直接给出一条 VLESS 或 Shadowsocks 链接，可重复传入 |
 | `--workers N` | `0` | 并行工作进程数，`0` 表示等于可用链路数 |
 | `--base-port N` | `21000` | 出口网关 SOCKS5 起始端口（HTTP 端口为 `+1000`） |
 | `--keep-gateway` | 关闭 | 并行补采结束后保留出口网关 |
 | `--retry-skipped` | 关闭 | 重置历史上被永久跳过的公告并重新尝试 |
 | `--reconcile` | 关闭 | 补采前做一次 raw 文件与状态库的双向对账 |
+| `--direct` | 关闭 | 强制本机直连，忽略链接配置 |
+| `--with-direct` | 关闭 | 在并行补采中加入本机直连节点 |
+| `--headless` / `--headed` | 并行时默认无头 | 控制补采浏览器是否显示窗口 |
+| `--solo-boost` / `--no-solo-boost` | 开启 | 控制单节点时的自动并发与节奏调整 |
 
 ### 清洗导出：`clean` 参数
 
@@ -257,7 +258,7 @@ export ALL_PROXY=socks5h://127.0.0.1:21001          # 或改用 HTTP 代理 127.
 .
 ├── config/categories.yaml     # 栏目、接口与默认节奏配置
 ├── data/
-│   ├── raw/                   # 原始 JSON/HTML（只增不改，可反复重跑 clean）
+│   ├── raw/                   # 列表 JSONL、详情 JSON（含 HTML）和字典快照
 │   ├── state/crawl_state.db   # SQLite 去重、全文状态与断点库
 │   ├── processed/             # clean 导出的结构化数据集
 │   └── browser_profile/       # Playwright 持久化 Chrome 配置目录
@@ -275,12 +276,19 @@ export ALL_PROXY=socks5h://127.0.0.1:21001          # 或改用 HTTP 代理 127.
 
 ### 核心字段
 
-- **公告主表 (`announcements`)**：`uuid`、`category`、`subtype`、`subtype_label`、`bid_id`、`bid_package_id`、`title`、`publish_date`、`sign_date`、`project_name`、`project_code`、`operator_group`（中国移动/中国联通/中国电信/中国铁塔/中国广电/其他）；基于 GB/T 2260（1981～2025）解析的 `province` / `city` / `county` / `adcode` / `region_level`；招标人、代理机构、行政监督部门、公示期、第一中标候选人及报价、招标方式、预算金额、开标时间及 **`full_text`（完整公告纯文本）**。
-- **中标候选人明细表 (`award_candidates`)**：通过 `announcement_uuid` 关联，含标段、名次、候选人名称、不含税/含税报价（折算元）、税率、折扣率、中标份额、工期、质量及项目经理等字段。
+- **公告主表（`announcements`）**以 `category`、`subtype`、`uuid` 组合标识公告。字段包括 `subtype_label`、`bid_id`、`bid_package_id`、`title`、`publish_date`、`sign_date`、`project_name`、`project_code`、`operator_group`（中国移动、中国联通、中国电信、中国铁塔、中国广电、其他），以及基于 GB/T 2260（1981～2025）解析的 `province`、`city`、`county`、`adcode` 和 `region_level`。公告内容还包括招标人、代理机构、行政监督部门、公示期、第一中标候选人及报价、招标方式、预算金额、开标时间和 `full_text`（完整公告纯文本）。
+- **中标候选人明细表（`award_candidates`）**可用 `subtype` 和 `announcement_uuid` 关联公告主表中的中标信息。字段包括标段、名次、候选人名称、不含税及含税报价（折算元）、税率、折扣率、中标份额、工期和项目经理。
+
+### 开发验证
+
+```bash
+.venv/bin/pytest -q
+uv build --wheel
+```
 
 ---
 
 ## 六、开源协议与致谢
 
-- 本项目基于 [MIT License](LICENSE) 开源，仅供学习交流与数据整理使用。
+- 项目代码采用 [MIT License](LICENSE)。采集数据保存在本地，数据发布范围和许可须根据公告来源与内容另行确定。
 - 行政区划映射数据源自开源项目 [yescallop/areacodes](https://github.com/yescallop/areacodes)（[CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)）。

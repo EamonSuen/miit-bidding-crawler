@@ -371,3 +371,210 @@ def test_claim_details_uses_partial_index_without_temp_btree(tmp_path: Path) -> 
         multi_details = " ".join(str(r["detail"]) for r in multi_plan)
         assert "idx_announcements_claim_order" in multi_details
         assert "TEMP B-TREE" not in multi_details.upper()
+
+        summary_plan = db.conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT
+                COALESCE(SUM(CASE WHEN detail_fetched = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN detail_fetched = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN detail_skipped_reason != '' THEN 1 ELSE 0 END), 0)
+            FROM announcements
+            WHERE (category = ? AND subtype = ?)
+            """,
+            ["award", "candidate_publicity"],
+        ).fetchall()
+        summary_details = " ".join(str(r["detail"]) for r in summary_plan).upper()
+        assert "IDX_ANNOUNCEMENTS_SUMMARY" in summary_details
+        assert "COVERING INDEX" in summary_details
+
+        release_plan = db.conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            UPDATE announcements
+            SET detail_claim_owner = '', detail_claim_until = 0
+            WHERE detail_claim_owner = ? AND detail_claim_owner != ''
+            """,
+            ["w1"],
+        ).fetchall()
+        release_details = " ".join(str(r["detail"]) for r in release_plan).upper()
+        assert "IDX_ANNOUNCEMENTS_CLAIM_OWNER" in release_details
+
+
+def test_shared_numeric_uuid_across_subtypes_is_isolated(tmp_path: Path) -> None:
+    """2020 年底前不同业务表存在相同 20 位数字 ID，各子栏目读写/领取/跳过/对账必须完全隔离。"""
+    shared_uid = "00000000000000050337"
+    root = tmp_path
+    (root / "data" / "state").mkdir(parents=True)
+    raw = RawStore(root / "data" / "raw")
+
+    with StateDB(root / "data" / "state" / "crawl_state.db") as db:
+        ins1, upd1 = db.upsert_list_items(
+            [
+                RawListItem(
+                    uuid=shared_uid,
+                    category="award",
+                    subtype="candidate_publicity",
+                    title="2017年候选人公示项目",
+                    publish_date="2017-09-28",
+                    bid_id="00000000000000044466",
+                    source_url="https://txzbgl.miit.gov.cn/zbtb/gateway/gatewayPublicity/bidPublicityList",
+                    raw_json={"uuid": shared_uid, "publicityTitle": "2017年候选人公示项目"},
+                )
+            ]
+        )
+        ins2, upd2 = db.upsert_list_items(
+            [
+                RawListItem(
+                    uuid=shared_uid,
+                    category="award",
+                    subtype="performance_publicity",
+                    title="2020年中标业绩公示项目",
+                    publish_date="2020-09-29",
+                    bid_id="00000000000000076193",
+                    source_url="https://txzbgl.miit.gov.cn/zbtb/gateway/gatewayExpert/getBidInformationList",
+                    raw_json={"uuid": shared_uid, "bidProjectName": "2020年中标业绩公示项目"},
+                )
+            ]
+        )
+        ins3, upd3 = db.upsert_list_items(
+            [
+                RawListItem(
+                    uuid=shared_uid,
+                    category="bid",
+                    subtype="bid_bulletin",
+                    title="2018年招标公告项目",
+                    publish_date="2018-05-01",
+                    source_url="https://txzbgl.miit.gov.cn/zbtb/gateway/gatewayPublicity/bidBulletinList",
+                    raw_json={"uuid": shared_uid, "bulletinTitle": "2018年招标公告项目"},
+                )
+            ]
+        )
+        assert (ins1, upd1) == (1, 0)
+        assert (ins2, upd2) == (1, 0)
+        assert (ins3, upd3) == (1, 0)
+
+        # 原有记录元数据绝不被后续同 UUID 子栏目覆盖
+        cand_meta = db.get_announcement_meta(
+            shared_uid, category="award", subtype="candidate_publicity"
+        )
+        perf_meta = db.get_announcement_meta(
+            shared_uid, category="award", subtype="performance_publicity"
+        )
+        assert cand_meta is not None and cand_meta["title"] == "2017年候选人公示项目"
+        assert cand_meta["publish_date"] == "2017-09-28"
+        assert perf_meta is not None and perf_meta["title"] == "2020年中标业绩公示项目"
+        assert perf_meta["publish_date"] == "2020-09-29"
+
+        # 仅完成 candidate_publicity 详情，不影响 performance_publicity 的待采与领取
+        saved_cand = raw.save_detail(
+            RawDetailRecord(
+                uuid=shared_uid,
+                category="award",
+                subtype="candidate_publicity",
+                title="2017年候选人公示项目",
+            )
+        )
+        db.mark_detail_fetched(
+            uuid=shared_uid,
+            category="award",
+            subtype="candidate_publicity",
+            detail_file_path=str(saved_cand.relative_to(root)),
+        )
+        assert db.is_detail_fetched(shared_uid, category="award", subtype="candidate_publicity") is True
+        assert db.is_detail_fetched(shared_uid, category="award", subtype="performance_publicity") is False
+
+        # 同时领取 performance_publicity 和 bid_bulletin 的同 UUID 记录并独立续租/跳过/失败/释放
+        claimed = db.claim_details(
+            "w1",
+            [("award", "performance_publicity"), ("bid", "bid_bulletin")],
+            limit=10,
+        )
+        assert {(r["category"], r["subtype"], r["uuid"]) for r in claimed} == {
+            ("award", "performance_publicity", shared_uid),
+            ("bid", "bid_bulletin", shared_uid),
+        }
+        perf_key = ("award", "performance_publicity", shared_uid)
+        bid_key = ("bid", "bid_bulletin", shared_uid)
+        assert db.renew_detail_claims("w1", [perf_key]) == 1
+        db.mark_detail_skipped(
+            shared_uid, "仅跳过业绩", category="award", subtype="performance_publicity"
+        )
+        assert db.count_detail_skips([("award", "performance_publicity")]) == 1
+        assert db.count_detail_skips([("bid", "bid_bulletin")]) == 0
+
+        fail_cnt, auto_skip = db.record_detail_failure(
+            "w1", shared_uid, "HTTP 500", max_failures=3, category="bid", subtype="bid_bulletin"
+        )
+        assert (fail_cnt, auto_skip) == (1, False)
+        assert db.get_announcement_meta(shared_uid, category="bid", subtype="bid_bulletin")["detail_fail_count"] == 1
+        assert db.get_announcement_meta(shared_uid, category="award", subtype="candidate_publicity")["detail_fail_count"] == 0
+
+        # 对账应按 (category, subtype, uuid) 独立核验文件存在性
+        stats = db.reconcile_detail_state(
+            raw, [("award", "candidate_publicity"), ("award", "performance_publicity")]
+        )
+        assert stats == {"reset_missing_file": 0, "absorbed_existing_file": 0}
+        assert db.release_detail_claims("w1", [bid_key]) == 0  # 已在 record_detail_failure 中释放
+
+
+def test_old_bare_uuid_pk_migrates_to_composite_pk(tmp_path: Path) -> None:
+    """旧库 uuid TEXT PRIMARY KEY 打开后应自动升级为 (category, subtype, uuid) 复合主键。"""
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE announcements (
+            uuid TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            subtype TEXT NOT NULL,
+            title TEXT NOT NULL,
+            publish_date TEXT DEFAULT '',
+            bid_id TEXT DEFAULT '',
+            bid_package_id TEXT DEFAULT '',
+            list_page_num INTEGER,
+            list_source_url TEXT DEFAULT '',
+            detail_fetched INTEGER NOT NULL DEFAULT 0,
+            detail_fetched_at TEXT DEFAULT '',
+            detail_file_path TEXT DEFAULT '',
+            detail_endpoint TEXT DEFAULT '',
+            first_seen_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            raw_list_json TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO announcements (uuid, category, subtype, title, publish_date, "
+        "first_seen_at, updated_at, raw_list_json) "
+        "VALUES ('00000000000000000001', 'award', 'candidate_publicity', "
+        "'老候选人', '2016-01-01', '2026-01-01', '2026-01-01', '{}')"
+    )
+    conn.commit()
+    conn.close()
+
+    with StateDB(db_path) as db:
+        info = db.conn.execute("PRAGMA table_info(announcements)").fetchall()
+        pk_cols = [
+            str(r["name"])
+            for _, r in sorted((int(r["pk"]), r) for r in info if int(r["pk"] or 0) > 0)
+        ]
+        assert pk_cols == ["category", "subtype", "uuid"]
+        ins, upd = db.upsert_list_items(
+            [
+                RawListItem(
+                    uuid="00000000000000000001",
+                    category="award",
+                    subtype="performance_publicity",
+                    title="老中标业绩",
+                    publish_date="2018-01-01",
+                )
+            ]
+        )
+        assert (ins, upd) == (1, 0)
+        assert db.get_announcement_meta(
+            "00000000000000000001", category="award", subtype="candidate_publicity"
+        )["title"] == "老候选人"
+        assert db.get_announcement_meta(
+            "00000000000000000001", category="award", subtype="performance_publicity"
+        )["title"] == "老中标业绩"

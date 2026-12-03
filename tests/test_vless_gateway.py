@@ -306,3 +306,29 @@ def test_parse_direct_endpoint_and_cn_ip_extraction(tmp_path) -> None:
     assert _extract_ip("当前 IP：221.219.213.98  来自于：中国 北京 联通".encode(), "https://myip.ipip.net") == "221.219.213.98"
     assert _extract_ip(b"Current IP Address: 221.219.213.98\n", "https://ddns.oray.com/checkip") == "221.219.213.98"
     assert _extract_ip(b"221.219.213.98\n", "http://ip.3322.net") == "221.219.213.98"
+
+
+def test_fetch_egress_ip_direct_fallback_to_target_url(monkeypatch) -> None:
+    """直连槽位第三方 IP 回显全挂但目标站可达时，应通过兜底探测判定链路可用。"""
+    from miit_tenders.net import socks_probe
+
+    called_urls: list[str] = []
+
+    def fake_get(_host: str, _port: int, url: str, **_kw):
+        called_urls.append(url)
+        if "txzbgl.miit.gov.cn" in url:
+            return 200, b"<html>ok</html>"
+        raise socks_probe.SocksProbeError("timeout")
+
+    monkeypatch.setattr(socks_probe, "socks5_http_get", fake_get)
+    res = socks_probe.fetch_egress_ip(
+        "127.0.0.1",
+        21005,
+        urls=("https://ddns.oray.com/checkip",),
+        timeout=3.0,
+        fallback_target_url="https://txzbgl.miit.gov.cn/",
+        fallback_ip="direct",
+    )
+    assert res.ip == "direct"
+    assert "txzbgl.miit.gov.cn" in res.source
+    assert called_urls == ["https://ddns.oray.com/checkip", "https://txzbgl.miit.gov.cn/"]

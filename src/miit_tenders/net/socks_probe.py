@@ -22,9 +22,8 @@ IP_ECHO_URLS: tuple[str, ...] = (
 # 直连槽位优先使用国内回显站：在小火箭/Clash 规则分流模式下，国内站与目标站
 # txzbgl.miit.gov.cn 走同一条直连出口，才能准确探测到本机大陆 IP（而非代理 IP）。
 DIRECT_IP_ECHO_URLS: tuple[str, ...] = (
-    "https://myip.ipip.net",
-    "http://ip.3322.net",
     "https://ddns.oray.com/checkip",
+    "https://myip.ipip.net",
     *IP_ECHO_URLS,
 )
 
@@ -206,13 +205,21 @@ def fetch_egress_ip(
     *,
     urls: tuple[str, ...] = IP_ECHO_URLS,
     timeout: float = 12.0,
+    fallback_target_url: str = "",
+    fallback_ip: str = "direct",
 ) -> ProbeResult:
-    """通过指定 SOCKS5 端口探测出口 IP；失败时抛 :class:`SocksProbeError`。"""
+    """通过指定 SOCKS5 端口探测出口 IP；失败时抛 :class:`SocksProbeError`。
+
+    若指定了 ``fallback_target_url``（通常用于本机直连槽位兜底探测目标站），
+    当第三方 IP 回显站暂时不可达但目标站可正常连通时，仍判定该链路可用。
+    """
     errors: list[str] = []
     for url in urls:
         started = time.monotonic()
         try:
             status, body = socks5_http_get(proxy_host, proxy_port, url, timeout=timeout)
+        except ConnectionRefusedError as exc:
+            raise SocksProbeError(f"SOCKS5 端口未监听：{exc}") from exc
         except (OSError, SocksProbeError, ssl.SSLError) as exc:
             errors.append(f"{url} → {exc}")
             continue
@@ -226,5 +233,26 @@ def fetch_egress_ip(
         return ProbeResult(
             ip=ip, latency_ms=(time.monotonic() - started) * 1000.0, source=url
         )
+
+    if fallback_target_url:
+        started = time.monotonic()
+        try:
+            status, _body = socks5_http_get(
+                proxy_host,
+                proxy_port,
+                fallback_target_url,
+                timeout=timeout,
+                max_bytes=4096,
+            )
+            if 200 <= status < 500:
+                return ProbeResult(
+                    ip=fallback_ip,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    source=fallback_target_url,
+                )
+            errors.append(f"{fallback_target_url} → HTTP {status}")
+        except (OSError, SocksProbeError, ssl.SSLError) as exc:
+            errors.append(f"{fallback_target_url} → {exc}")
+
     detail = "；".join(errors[-3:]) if errors else "未知错误"
     raise SocksProbeError(f"出口探测失败：{detail}")

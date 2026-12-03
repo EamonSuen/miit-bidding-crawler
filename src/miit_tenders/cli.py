@@ -250,7 +250,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="并行编队模式下仍显示浏览器窗口",
     )
+    p_details.add_argument(
+        "--solo-boost",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="仅单一节点在线时自动免去多节点领取分配并提高并发与节奏（默认开启，--no-solo-boost 可关闭）",
+    )
     p_details.add_argument("--worker-label", default="", help=argparse.SUPPRESS)
+    p_details.add_argument("--pace-scale", type=float, default=1.0, help=argparse.SUPPRESS)
 
     # 4. clean: 结构化清洗导出
     p_clean = subparsers.add_parser(
@@ -578,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
                     keep_gateway=args.keep_gateway,
                     channel=args.channel,
                     headed=args.headed,
+                    solo_boost=args.solo_boost,
                 )
 
         if proxy and not is_fleet_child:
@@ -601,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
                 delay_max=args.delay_max,
                 retry_skipped=args.retry_skipped,
                 reconcile=args.reconcile,
+                solo_boost=args.solo_boost,
+                pace_scale=args.pace_scale,
             )
 
     if args.command == "clean":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import html
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -15,6 +16,7 @@ TITLE_KEYS = (
     "title",
     "bulletinTitle",
     "publicityTitle",
+    "bidProjectName",
     "noticeTitle",
     "bidName",
     "projectName",
@@ -27,6 +29,9 @@ DATE_KEYS = (
     "issueTime",
     "publicityDate",
     "publicityStartTime",
+    "extend3",
+    "bidAcceptanceNotificaiton",
+    "bidPublishDate",
     "releaseTime",
     "createTime",
     "updateTime",
@@ -46,6 +51,58 @@ HTML_KEYS = (
 )
 ATTACH_KEYS = ("fileList", "attachments", "attachList", "files", "enclosureList")
 
+# 工信部平台接口已验证的子栏目编码（优先于公告标题关键词与切栏瞬间的 UI 激活态）
+PUBLICITY_TYPE_TO_SUBTYPE: dict[str, str] = {
+    "11": "candidate_publicity",  # 中标候选人公示
+    "12": "result_publicity",     # 中标结果公示
+}
+BULLETIN_TYPE_TO_SUBTYPE: dict[str, str] = {
+    "21": "prequalification",     # 资格预审公告
+    "22": "bid_bulletin",         # 招标公告
+    "23": "termination",          # 招标终止公告
+}
+
+
+def _render_achieve_html(data: dict[str, Any]) -> str:
+    """将中标业绩详情（bidRecordTEntity）渲染为结构化 HTML，供正文清洗与全文检索。"""
+    parts: list[str] = []
+    project_name = str(data.get("bidProjectName") or "").strip()
+    if project_name:
+        parts.append(f"<h2>{html.escape(project_name)}中标信息</h2>")
+    proj_type = " - ".join(
+        str(data.get(k)).strip()
+        for k in ("nationFlag", "bidType", "bidSubtype")
+        if data.get(k) is not None and str(data.get(k)).strip()
+    )
+    for label, val in (
+        ("招标人", data.get("bidUser")),
+        ("项目编号", data.get("bidProjectCode")),
+        ("项目类型", proj_type),
+    ):
+        text = str(val or "").strip()
+        if text:
+            parts.append(f"<p>{label}：{html.escape(text)}</p>")
+    zb_list = data.get("zbData")
+    if isinstance(zb_list, list):
+        for item in zb_list:
+            if not isinstance(item, dict):
+                continue
+            seg = "；".join(
+                f"{k}：{html.escape(str(v).strip())}"
+                for k, v in (
+                    ("标段名称", item.get("bidPackageName")),
+                    ("标段编号", item.get("bidPackageCode")),
+                    ("中标人", item.get("acceptanceBidder")),
+                    ("中标价格", item.get("winningPrice")),
+                    ("中标份额", item.get("bidShare")),
+                    ("中标日期", item.get("bidAcceptanceNotificaiton")),
+                )
+                if v is not None and str(v).strip()
+            )
+            if seg:
+                parts.append(f"<p>{seg}</p>")
+    return "\n".join(parts)
+
 
 def _first_str(data: dict[str, Any], keys: tuple[str, ...]) -> str:
     for key in keys:
@@ -57,16 +114,34 @@ def _first_str(data: dict[str, Any], keys: tuple[str, ...]) -> str:
 
 def _normalize_short_date(value: str) -> str:
     text = value.strip()
+    if not text:
+        return ""
     if text.isdigit() and len(text) in (10, 13):
         ts = int(text) / (1000.0 if len(text) == 13 else 1.0)
         try:
             dt = datetime.fromtimestamp(ts, tz=timezone(timedelta(hours=8)))
+            if dt.year < 1990:
+                return ""
             return dt.strftime("%Y-%m-%d")
         except (OverflowError, OSError, ValueError):
             return ""
     if len(text) >= 10 and text[4:5] in ("-", "/", "."):
-        return text[:10].replace("/", "-").replace(".", "-")
+        norm = text[:10].replace("/", "-").replace(".", "-")
+        if norm[:4].isdigit() and int(norm[:4]) < 1990:
+            return ""
+        return norm
     return text
+
+
+def _first_valid_date(data: dict[str, Any], keys: tuple[str, ...] = DATE_KEYS) -> str:
+    for key in keys:
+        val = data.get(key)
+        if val is None or not str(val).strip():
+            continue
+        norm = _normalize_short_date(str(val))
+        if norm:
+            return norm
+    return ""
 
 
 def infer_category_subtype(
@@ -75,26 +150,46 @@ def infer_category_subtype(
     active_subtype: str = "",
     url: str = "",
     title: str = "",
+    publicity_type: str = "",
+    bulletin_type: str = "",
 ) -> tuple[str, str]:
-    """根据接口路径、标题与激活 UI 标签推断 (category, subtype)。"""
+    """根据接口路径、请求/响应类型码、激活 UI 标签与标题推断 (category, subtype)。
+
+    优先级：
+    1. 已验证的接口类型码（``publicityType`` / ``bulletinType``），杜绝切栏瞬间默认请求串栏，
+       以及单条公告标题里含「中标结果」等字样时把整页错划给别的子栏目；
+    2. 与接口大类一致的 ``active_subtype``；
+    3. 无明确上下文时再按标题与 URL 关键词兜底。
+    """
     url_low = url.lower()
+    ptype = str(publicity_type or "").strip()
+    btype = str(bulletin_type or "").strip()
+
+    # 中标业绩公示使用专属接口（位于 gatewayExpert 路径下）
+    if "getbidinformationlist" in url_low or "getachievedetail" in url_low:
+        return "award", "performance_publicity"
+
     # 先依据已验证的明确接口路径限定大类，防止切换瞬间串类
     if "bidbulletinlist" in url_low or "bidbulletininfo" in url_low:
+        if btype in BULLETIN_TYPE_TO_SUBTYPE:
+            return "bid", BULLETIN_TYPE_TO_SUBTYPE[btype]
+        if active_category == "bid" and active_subtype:
+            return "bid", active_subtype
         if "资格预审" in title:
             return "bid", "prequalification"
         if "终止" in title:
             return "bid", "termination"
-        if active_category == "bid" and active_subtype:
-            return "bid", active_subtype
         return "bid", "bid_bulletin"
 
     if "bidpublicitylist" in url_low or "bidpublicityinfo" in url_low:
+        if ptype in PUBLICITY_TYPE_TO_SUBTYPE:
+            return "award", PUBLICITY_TYPE_TO_SUBTYPE[ptype]
+        if active_category == "award" and active_subtype:
+            return "award", active_subtype
         if "中标结果" in title:
             return "award", "result_publicity"
         if "中标业绩" in title:
             return "award", "performance_publicity"
-        if active_category == "award" and active_subtype:
-            return "award", active_subtype
         return "award", "candidate_publicity"
 
     if active_category and active_subtype:
@@ -197,6 +292,7 @@ class ResponseRouter:
             path=path,
             query=parsed_url.query,
             payload=payload,
+            request_body=request_body,
             active_category=active_category,
             active_subtype=active_subtype,
             active_page_url=active_page_url,
@@ -242,15 +338,22 @@ class ResponseRouter:
         path: str,
         query: str,
         payload: dict[str, Any],
+        request_body: Any = None,
         active_category: str,
         active_subtype: str,
         active_page_url: str,
         fallback_title: str,
         fallback_publish_date: str,
     ) -> ParsedResponse | None:
+        is_achieve_detail = "getachievedetail" in path.lower()
         data = payload.get("data")
         if not isinstance(data, dict):
-            return None
+            alt = payload.get("bidRecordTEntity")
+            if isinstance(alt, dict):
+                data = alt
+                is_achieve_detail = True
+            else:
+                return None
 
         # 排除嵌套分页结构
         if any(k in data for k in ("list", "records", "rows")) and "uuid" not in data:
@@ -258,8 +361,15 @@ class ResponseRouter:
 
         qs = parse_qs(query)
         query_uuid = (qs.get("uuid") or qs.get("id") or [""])[0].strip()
-        uuid = _first_str(data, UUID_KEYS) or query_uuid
+        req_uuid = (
+            _first_str(request_body, UUID_KEYS)
+            if isinstance(request_body, dict)
+            else ""
+        )
+        uuid = _first_str(data, UUID_KEYS) or query_uuid or req_uuid
         html_content = _first_str(data, HTML_KEYS)
+        if not html_content and is_achieve_detail:
+            html_content = _render_achieve_html(data)
 
         is_known_detail = any(
             ep in path
@@ -273,14 +383,16 @@ class ResponseRouter:
             return None
 
         title = _first_str(data, TITLE_KEYS) or fallback_title
-        publish_date = _normalize_short_date(
-            _first_str(data, DATE_KEYS) or fallback_publish_date
+        publish_date = _first_valid_date(data, DATE_KEYS) or _normalize_short_date(
+            fallback_publish_date
         )
         cat, sub = infer_category_subtype(
             active_category=active_category,
             active_subtype=active_subtype,
             url=f"{url} {active_page_url}",
             title=title,
+            publicity_type=str(data.get("publicityType") or ""),
+            bulletin_type=str(data.get("bulletinType") or ""),
         )
 
         attachments: list[dict[str, Any]] = []
@@ -342,8 +454,12 @@ class ResponseRouter:
         if not isinstance(raw_list, list):
             return None
 
-        # 排除专家入库等非招中标公示列表
-        if "gatewayExpert" in url:
+        # 排除门户首页预览接口（*ListDoor 固定 10 条）及专家库非招中标接口；
+        # 放行中标业绩公示专属列表接口 gatewayExpert/getBidInformationList。
+        url_low = url.lower()
+        if "listdoor" in url_low:
+            return None
+        if "gatewayexpert" in url_low and "getbidinformationlist" not in url_low:
             return None
 
         page_num = self._safe_int(
@@ -370,11 +486,24 @@ class ResponseRouter:
                 if sample_title:
                     break
 
+        req_publicity_type = (
+            str(request_body.get("publicityType") or "").strip()
+            if isinstance(request_body, dict)
+            else ""
+        )
+        req_bulletin_type = (
+            str(request_body.get("bulletinType") or "").strip()
+            if isinstance(request_body, dict)
+            else ""
+        )
+
         cat, sub = infer_category_subtype(
             active_category=active_category,
             active_subtype=active_subtype,
             url=url,
             title=sample_title,
+            publicity_type=req_publicity_type,
+            bulletin_type=req_bulletin_type,
         )
 
         items: list[RawListItem] = []
@@ -391,6 +520,8 @@ class ResponseRouter:
                 active_subtype=sub if sub != "unknown" else "",
                 url=url,
                 title=title,
+                publicity_type=str(entry.get("publicityType") or req_publicity_type),
+                bulletin_type=str(entry.get("bulletinType") or req_bulletin_type),
             )
             items.append(
                 RawListItem(
@@ -398,7 +529,7 @@ class ResponseRouter:
                     category=item_cat,
                     subtype=item_sub,
                     title=title,
-                    publish_date=_normalize_short_date(_first_str(entry, DATE_KEYS)),
+                    publish_date=_first_valid_date(entry, DATE_KEYS),
                     bid_id=str(entry.get("bidId") or "").strip(),
                     bid_package_id=str(entry.get("bidPackageId") or "").strip(),
                     source_url=url,

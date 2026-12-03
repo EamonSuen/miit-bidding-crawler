@@ -36,10 +36,16 @@ from .pagination import (
     DEFAULT_PAGE_SIZE,
     LIST_ENDPOINT_PATTERNS,
     MAX_PAGE_SIZE,
+    OVERSIZED_MIN_SPLIT_SIZE,
+    apply_list_override,
     apply_page_size,
     dom_ready_timeout_ms,
+    is_list_endpoint_url,
+    is_stream_constraints_error,
     list_load_timeout,
     list_only_page_delay,
+    next_split_page_size,
+    sub_pages_for_range,
     transition_wait_timeout,
 )
 from .response_router import ParsedResponse, ResponseRouter, _normalize_short_date
@@ -88,6 +94,10 @@ class BrowserCollector:
             )
         self.page_size = max(0, min(page_size, MAX_PAGE_SIZE))
         self._page_size_synced = False
+        # 超限拆页恢复时的临时请求改写 (page_num, limit)；正常翻页时为 None
+        self._route_list_override: tuple[int | None, int] | None = None
+        self._oversized_seq: int = 0
+        self._last_oversized_error: dict[str, Any] | None = None
         self.raw_store = RawStore(config.raw_dir)
         self.state_db = StateDB(config.state_db_path)
         self.router = ResponseRouter(config)
@@ -106,9 +116,15 @@ class BrowserCollector:
         self._quiet_detail_log: bool = False
         self._active_progress: Progress | None = None
         self._active_list_latest_date: str = ""
-        # 进程内详情接口缓存，避免每条公告重复读写 learned_endpoints 争抢 WAL 锁
+        # 进程内接口缓存，避免每页列表或每条公告重复读写 learned_endpoints 争抢 WAL 锁
         self._resolved_detail_endpoints: dict[str, str] = {}
         self._recorded_detail_endpoints: dict[str, str] = {}
+        self._recorded_list_endpoints: dict[str, str] = {}
+        self._subtype_list_pages: dict[tuple[str, str], int] = {}
+        # 记录最近一次正式列表接口真实归属与整页重载序号，避免纯 DOM 样式误判“页面已刷新”
+        self._nav_reset_seq: int = 0
+        self._confirmed_list_pair: tuple[str, str] | None = None
+        self._confirmed_list_nav_seq: int = -1
 
         # 本次会话统计
         self.session_stats = {
@@ -176,29 +192,38 @@ class BrowserCollector:
     # 列表单页条数设置
     # ------------------------------------------------------------------
     def _setup_page_size_route(self, context: Any) -> None:
-        """在上下文级别设置列表请求的单页条数参数。"""
-        if self.page_size <= 0:
-            return
+        """在上下文级别挂载列表请求路由（支持自定义单页条数与 5MB 超限自动拆页恢复）。"""
         for pattern in LIST_ENDPOINT_PATTERNS:
             context.route(pattern, self._handle_list_route)
-        self.console.print(
-            f"[cyan]已设置每页 {self.page_size} 条（默认 {DEFAULT_PAGE_SIZE} 条），"
-            "首屏加载后将以服务端实际返回为准。[/cyan]"
-        )
+        if self.page_size > 0:
+            self.console.print(
+                f"[cyan]已设置每页 {self.page_size} 条（默认 {DEFAULT_PAGE_SIZE} 条），"
+                "首屏加载后将以服务端实际返回为准。[/cyan]"
+            )
 
     def _handle_list_route(self, route: Any) -> None:
         updated_body = None
         headers = None
-        try:
-            request = route.request
-            updated_body = apply_page_size(request.post_data, self.page_size)
-            if updated_body is not None:
-                # 请求体长度变化时避免沿用旧的 content-length
-                headers = {
-                    k: v for k, v in request.headers.items() if k.lower() != "content-length"
-                }
-        except Exception:
-            updated_body = None
+        override = self._route_list_override
+        if override is not None:
+            target_page, target_limit = override
+        else:
+            target_page, target_limit = None, self.page_size
+        if target_limit > 0 or target_page is not None:
+            try:
+                request = route.request
+                updated_body = apply_list_override(
+                    request.post_data, target_limit, page_num=target_page
+                )
+                if updated_body is not None:
+                    # 请求体长度变化时避免沿用旧的 content-length
+                    headers = {
+                        k: v
+                        for k, v in request.headers.items()
+                        if k.lower() != "content-length"
+                    }
+            except Exception:
+                updated_body = None
         if updated_body is None:
             route.continue_()
         else:
@@ -206,6 +231,8 @@ class BrowserCollector:
 
     def _sync_server_page_size(self, parsed: ParsedResponse) -> None:
         """以服务端返回的 pageSize 为准：采纳则沿用，受限时按服务端实际值继续。"""
+        if getattr(self, "_route_list_override", None) is not None:
+            return
         if self.page_size <= 0 or self._page_size_synced:
             return
         if not parsed.page_size or parsed.page_size <= 0:
@@ -224,12 +251,85 @@ class BrowserCollector:
             f"将按 {actual} 条/页继续。[/yellow]"
         )
 
+    def _record_oversized_list_error(
+        self,
+        url: str,
+        detail: str,
+        *,
+        request_body: Any = None,
+    ) -> None:
+        """捕获列表接口 5MB JSON 超限（StreamConstraintsException），立刻通知主循环拆页恢复。"""
+        req_page: int | None = None
+        req_limit: int | None = None
+        if isinstance(request_body, dict):
+            for key in ("page", "pageNum"):
+                val = request_body.get(key)
+                if val is not None:
+                    try:
+                        req_page = int(val)
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            val_limit = request_body.get("limit")
+            if val_limit is not None:
+                try:
+                    req_limit = int(val_limit)
+                except (TypeError, ValueError):
+                    pass
+        if req_limit is None or req_limit <= 0:
+            override = self._route_list_override
+            req_limit = (
+                override[1]
+                if (override is not None and override[1] > 0)
+                else self._effective_page_size()
+            )
+        self._oversized_seq += 1
+        self._last_oversized_error = {
+            "seq": self._oversized_seq,
+            "url": url,
+            "page_num": req_page,
+            "page_size": req_limit,
+            "detail": detail.strip()[:200],
+        }
+        out_console = (
+            self._active_progress.console
+            if self._active_progress is not None
+            else self.console
+        )
+        pg_hint = f"第 {req_page} 页" if req_page else "当前页"
+        out_console.print(
+            f"[yellow]⚠ {pg_hint}（{req_limit} 条/页）触发服务端 5MB JSON 长度上限"
+            f"（StreamConstraintsException），即将自动缩小页大小拆分采集…[/yellow]"
+        )
+
     def _attach_response_listener(self, page: Any) -> None:
         def on_response(response: Any) -> None:
             url = response.url
             if self.config.base_url not in url:
                 return
+
+            is_list_ep = is_list_endpoint_url(url)
+            request_body: Any = None
+            try:
+                post_data = response.request.post_data
+                if post_data:
+                    try:
+                        request_body = json.loads(post_data)
+                    except json.JSONDecodeError:
+                        request_body = post_data
+            except Exception:
+                request_body = None
+
             if response.status != 200:
+                if is_list_ep and "/gateway/list" in page.url:
+                    try:
+                        err_text = response.text()
+                    except Exception:
+                        err_text = ""
+                    if is_stream_constraints_error(err_text):
+                        self._record_oversized_list_error(
+                            url, err_text, request_body=request_body
+                        )
                 return
 
             content_type = (response.headers.get("content-type") or "").lower()
@@ -241,16 +341,18 @@ class BrowserCollector:
             except Exception:
                 return
 
-            request_body: Any = None
-            try:
-                post_data = response.request.post_data
-                if post_data:
-                    try:
-                        request_body = json.loads(post_data)
-                    except json.JSONDecodeError:
-                        request_body = post_data
-            except Exception:
-                request_body = None
+            if (
+                is_list_ep
+                and "/gateway/list" in page.url
+                and isinstance(payload, dict)
+                and payload.get("code") not in (0, None)
+            ):
+                msg = str(payload.get("msg") or payload.get("message") or "")
+                if is_stream_constraints_error(msg):
+                    self._record_oversized_list_error(
+                        url, msg, request_body=request_body
+                    )
+                    return
 
             parsed = self.router.classify_and_parse(
                 url=url,
@@ -271,6 +373,14 @@ class BrowserCollector:
 
         page.on("response", on_response)
 
+        def on_dom_loaded(*_args: Any) -> None:
+            self._nav_reset_seq += 1
+
+        try:
+            page.on("domcontentloaded", on_dom_loaded)
+        except Exception:
+            pass
+
     def _handle_parsed_response(
         self, parsed: ParsedResponse, *, request_body: Any = None
     ) -> None:
@@ -285,7 +395,19 @@ class BrowserCollector:
             return
 
         if parsed.kind == "list":
-            self.last_list_event = parsed
+            pair = (parsed.category, parsed.subtype)
+            self._subtype_list_pages[pair] = self._subtype_list_pages.get(pair, 0) + 1
+            self._confirmed_list_pair = pair
+            self._confirmed_list_nav_seq = self._nav_reset_seq
+            matches_active = (
+                not self.active_subtype
+                or (
+                    parsed.category == self.active_category
+                    and parsed.subtype == self.active_subtype
+                )
+            )
+            if matches_active:
+                self.last_list_event = parsed
             self.raw_store.append_list_page(
                 category=parsed.category,
                 subtype=parsed.subtype,
@@ -309,18 +431,24 @@ class BrowserCollector:
                     request_body=request_body,
                     filter_hash=self.current_filter_hash,
                 )
-            if parsed.subtype and parsed.subtype != "unknown":
+            if (
+                parsed.subtype
+                and parsed.subtype != "unknown"
+                and self._recorded_list_endpoints.get(parsed.subtype) != parsed.url
+            ):
                 self.state_db.record_learned_endpoint(
                     subtype=parsed.subtype,
                     list_endpoint=parsed.url,
                     sample_request_json=request_body,
                 )
+                self._recorded_list_endpoints[parsed.subtype] = parsed.url
             self.session_stats["list_pages"] += 1
             self.session_stats["new_items"] += new_cnt
             dates = [it.publish_date for it in parsed.list_items if it.publish_date]
             if dates:
                 date_span = dates[0] if dates[0] == dates[-1] else f"{dates[0]}~{dates[-1]}"
-                self._active_list_latest_date = dates[-1]
+                if matches_active:
+                    self._active_list_latest_date = dates[-1]
             else:
                 date_span = "----"
             first_title = (parsed.list_items[0].title if parsed.list_items else "")[:40]
@@ -351,7 +479,11 @@ class BrowserCollector:
                 or rec.category == "unknown"
                 or rec.subtype == "unknown"
             ):
-                meta = self.state_db.get_announcement_meta(rec.uuid)
+                meta = self.state_db.get_announcement_meta(
+                    rec.uuid,
+                    category=rec.category if rec.category != "unknown" else None,
+                    subtype=rec.subtype if rec.subtype != "unknown" else None,
+                )
                 if meta:
                     if not rec.title:
                         rec.title = str(meta.get("title") or "")
@@ -551,6 +683,8 @@ class BrowserCollector:
         delay_max: float = 1.2,
         retry_skipped: bool = False,
         reconcile: bool = False,
+        solo_boost: bool = False,
+        pace_scale: float = 1.0,
     ) -> int:
         """全文补采：领取式队列 + 前后重复检查，具体实现在 detail_worker。"""
         from .detail_worker import run_detail_backfill
@@ -566,6 +700,8 @@ class BrowserCollector:
             delay_max=delay_max,
             retry_skipped=retry_skipped,
             reconcile=reconcile,
+            solo_boost=solo_boost,
+            pace_scale=pace_scale,
         )
 
     # ------------------------------------------------------------------
@@ -633,7 +769,7 @@ class BrowserCollector:
         time.sleep(1.0)
 
     def _click_sidebar_category(self, page: Any, category: str) -> bool:
-        """忽略换行与空白，精准点击左侧主栏目菜单项。"""
+        """忽略换行与空白，精准点击左侧主栏目菜单项（避免误点顶部子标签容器）。"""
         keywords = (
             ["中标候选人公示", "中标结果公示"]
             if category == "award"
@@ -645,14 +781,27 @@ class BrowserCollector:
                     """(kws) => {
                         const els = Array.from(document.querySelectorAll('li, div, a, span'));
                         let best = null;
-                        let bestLen = Infinity;
+                        let bestKey = null;
                         for (const el of els) {
                             const rect = el.getBoundingClientRect();
-                            if (rect.width <= 0 || rect.height <= 0 || rect.left > 450) continue;
+                            if (rect.width <= 0 || rect.height <= 0 || rect.left > 420) continue;
                             const txt = (el.innerText || '').replace(/\\s+/g, '');
-                            if (kws.every(k => txt.includes(k)) && txt.length < bestLen) {
+                            if (!kws.every(k => txt.includes(k))) continue;
+                            const hasSlash = txt.includes('/');
+                            // 优先匹配左侧菜单带 "/" 的组合项且更靠左、文案最紧凑的节点
+                            const key = [
+                                hasSlash ? 0 : 1,
+                                rect.left <= 280 ? 0 : 1,
+                                txt.length,
+                                Math.round(rect.left),
+                            ];
+                            const better = !bestKey || key.some((v, idx) => {
+                                if (v !== bestKey[idx]) return v < bestKey[idx];
+                                return false;
+                            });
+                            if (better) {
                                 best = el;
-                                bestLen = txt.length;
+                                bestKey = key;
                             }
                         }
                         if (best) {
@@ -667,53 +816,383 @@ class BrowserCollector:
         except Exception:
             return False
 
-    def _is_text_currently_visible(self, page: Any, text: str) -> bool:
-        try:
-            # 使用 exact=True 仅匹配顶部独立子标签，避免误匹配左侧主栏目组合文案
-            return page.get_by_text(text, exact=True).first.is_visible(timeout=800)
-        except Exception:
-            return False
+    def _subtab_label_context(self, spec_or_label: SubtypeSpec | str) -> dict[str, Any]:
+        """构造顶部子标签定位上下文（目标文案、同大类兄弟标签、其他大类标签）。"""
+        if isinstance(spec_or_label, SubtypeSpec):
+            spec = spec_or_label
+        else:
+            spec = self.config.resolve_subtype_by_label(spec_or_label)
+        if spec is None:
+            label = str(spec_or_label).strip()
+            return {
+                "targetLabel": label,
+                "siblingLabels": [label] if label else [],
+                "otherCategoryLabels": [],
+            }
+        sibling_keys = self.config.category_subtypes.get(spec.category, ())
+        sibling_labels = [
+            self.config.subtypes[k].label
+            for k in sibling_keys
+            if k in self.config.subtypes and self.config.subtypes[k].label
+        ]
+        other_labels = [
+            s.label
+            for s in self.config.subtypes.values()
+            if s.category != spec.category and s.label
+        ]
+        return {
+            "targetLabel": spec.label,
+            "siblingLabels": sibling_labels or [spec.label],
+            "otherCategoryLabels": other_labels,
+        }
 
-    def _is_subtab_active(self, page: Any, label: str) -> bool:
+    def _inspect_subtab(
+        self, page: Any, spec_or_label: SubtypeSpec | str, *, mark_target: bool = False
+    ) -> dict[str, Any]:
+        """在主内容区顶部子标签栏精确定位目标子标签，避免误命中左侧导航栏或表格正文。"""
+        ctx = self._subtab_label_context(spec_or_label)
+        ctx["markTarget"] = bool(mark_target)
         try:
-            return bool(
-                page.evaluate(
-                    """(targetLabel) => {
-                        const candidates = Array.from(document.querySelectorAll('button, div, span, li, a'))
-                            .filter(el => (el.innerText || '').trim() === targetLabel);
-                        for (const el of candidates) {
-                            const cls = (el.className || '').toString().toLowerCase();
-                            const bg = window.getComputedStyle(el).backgroundColor || '';
-                            if (cls.includes('active') || cls.includes('primary') || cls.includes('checked')) {
-                                return true;
+            res = page.evaluate(
+                """({ targetLabel, siblingLabels, otherCategoryLabels, markTarget }) => {
+                    if (markTarget) {
+                        document.querySelectorAll('[data-miit-subtab-target]').forEach(
+                            el => el.removeAttribute('data-miit-subtab-target')
+                        );
+                    }
+                    const norm = (s) => (s || '').replace(/\\s+/g, '').trim();
+                    const isVisible = (el) => {
+                        if (!el || el.nodeType !== 1) return false;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) return false;
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
+                            return false;
+                        }
+                        return true;
+                    };
+                    const isBlueColor = (raw) => {
+                        const m = (raw || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?/);
+                        if (!m) return false;
+                        if (m[4] !== undefined && Number(m[4]) === 0) return false;
+                        const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+                        return b > 150 && r < 110 && (b - r) > 60;
+                    };
+                    const hasActiveSignal = (el) => {
+                        const selfLabel = norm(el.innerText);
+                        const nodes = [el];
+                        if (el.parentElement && norm(el.parentElement.innerText) === selfLabel) {
+                            nodes.push(el.parentElement);
+                        }
+                        for (const desc of el.querySelectorAll('*')) {
+                            if (norm(desc.innerText) === selfLabel) nodes.push(desc);
+                        }
+                        for (const node of nodes) {
+                            const cls = (node.className || '').toString().toLowerCase();
+                            if (
+                                cls.includes('active') ||
+                                cls.includes('primary') ||
+                                cls.includes('checked') ||
+                                cls.includes('selected') ||
+                                cls.includes('current') ||
+                                node.getAttribute('aria-selected') === 'true'
+                            ) {
+                                return { active: true, kind: 'class' };
                             }
-                            // 蓝色高亮激活胶囊按钮（rgb 中 B 分量显著高于 R）
-                            const m = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
-                            if (m && Number(m[3]) > 160 && Number(m[1]) < 100) {
+                            const st = window.getComputedStyle(node);
+                            if (isBlueColor(st.backgroundColor)) {
+                                return { active: true, kind: 'bg' };
+                            }
+                            if (isBlueColor(st.borderBottomColor) && parseFloat(st.borderBottomWidth || '0') >= 1.5) {
+                                return { active: true, kind: 'border' };
+                            }
+                        }
+                        return { active: false, kind: '' };
+                    };
+                    const hasBlueText = (el) => {
+                        const selfLabel = norm(el.innerText);
+                        if (isBlueColor(window.getComputedStyle(el).color)) return true;
+                        for (const desc of el.querySelectorAll('*')) {
+                            if (norm(desc.innerText) === selfLabel && isBlueColor(window.getComputedStyle(desc).color)) {
                                 return true;
                             }
                         }
                         return false;
-                    }""",
-                    label,
-                )
+                    };
+
+                    // 1. 收集所有非表格、非下拉项、且完整文本等于 targetLabel 的可见节点
+                    const rawNodes = Array.from(
+                        document.querySelectorAll('button, a, li, span, div, p, [role="tab"]')
+                    ).filter(el => {
+                        if (!isVisible(el)) return false;
+                        if (el.closest('table, tbody, thead, tr, td, select, .el-select-dropdown, .el-picker-panel')) {
+                            return false;
+                        }
+                        return norm(el.innerText) === targetLabel;
+                    });
+
+                    // 2. 向上合并至同文案最外层可点击/带样式容器（如 <button><span>招标终止公告</span></button>）
+                    const seen = new Set();
+                    const candidates = [];
+                    for (const node of rawNodes) {
+                        let cur = node;
+                        for (let depth = 0; depth < 3 && cur.parentElement; depth++) {
+                            const p = cur.parentElement;
+                            if (norm(p.innerText) === targetLabel && isVisible(p)) {
+                                cur = p;
+                            } else {
+                                break;
+                            }
+                        }
+                        if (!seen.has(cur)) {
+                            seen.add(cur);
+                            candidates.push(cur);
+                        }
+                    }
+
+                    const siblingSet = new Set(siblingLabels || [targetLabel]);
+                    const otherList = otherCategoryLabels || [];
+
+                    let best = null;
+                    let bestScore = -Infinity;
+                    let bestContainer = null;
+
+                    for (const el of candidates) {
+                        // 仅排除紧凑的左侧斜杠组合菜单（绝不能把外层含列表/日期斜杠的整页容器误判为侧栏）
+                        let inSidebar = false;
+                        const rectE = el.getBoundingClientRect();
+                        let p = el.parentElement;
+                        for (let d = 0; d < 3 && p; d++, p = p.parentElement) {
+                            const ptxt = norm(p.innerText);
+                            const rectP = p.getBoundingClientRect();
+                            if (d <= 1 && ptxt.length <= 45 && ptxt.includes('/')) {
+                                const sibInParent = Array.from(siblingSet).filter(l => ptxt.includes(l)).length;
+                                if (sibInParent >= 2) {
+                                    inSidebar = true;
+                                    break;
+                                }
+                            }
+                            if (
+                                ptxt.length <= 220 &&
+                                rectE.left < 260 &&
+                                rectP.width > 0 &&
+                                rectP.width < 320 &&
+                                otherList.some(ol => ptxt.includes(ol))
+                            ) {
+                                inSidebar = true;
+                                break;
+                            }
+                        }
+                        if (inSidebar) continue;
+
+                        // 查找包含同大类多个独立兄弟子标签的顶部栏容器
+                        let matchedSiblings = 1;
+                        let tabBar = null;
+                        let anc = el.parentElement;
+                        for (let d = 0; d < 4 && anc; d++, anc = anc.parentElement) {
+                            const ancTxt = norm(anc.innerText);
+                            if (ancTxt.length > 260 || otherList.some(ol => ancTxt.includes(ol))) break;
+                            const found = new Set();
+                            for (const sub of anc.querySelectorAll('button, a, li, span, div, p, [role="tab"]')) {
+                                if (!isVisible(sub)) continue;
+                                const t = norm(sub.innerText);
+                                if (siblingSet.has(t)) found.add(t);
+                            }
+                            if (found.size >= 2) {
+                                matchedSiblings = found.size;
+                                tabBar = anc;
+                                break;
+                            }
+                        }
+
+                        const rect = el.getBoundingClientRect();
+                        const docY = rect.top + window.scrollY;
+                        let score = 0;
+                        if (tabBar) {
+                            score += 1000 + matchedSiblings * 100;
+                        }
+                        if (rect.left >= 160) score += 100;
+                        if (docY < 650) score += 80;
+                        if (rect.height <= 90 && rect.width <= 320) score += 40;
+                        const tag = (el.tagName || '').toUpperCase();
+                        const cls = (el.className || '').toString().toLowerCase();
+                        if (
+                            tag === 'BUTTON' ||
+                            tag === 'LI' ||
+                            tag === 'A' ||
+                            el.getAttribute('role') === 'tab' ||
+                            cls.includes('tab') ||
+                            cls.includes('btn') ||
+                            cls.includes('item')
+                        ) {
+                            score += 30;
+                        }
+                        if (score > bestScore) {
+                            bestScore = score;
+                            best = el;
+                            bestContainer = tabBar;
+                        }
+                    }
+
+                    if (!best) {
+                        return { found: false, active: false, otherSiblingActive: false };
+                    }
+                    if (markTarget) {
+                        best.setAttribute('data-miit-subtab-target', '1');
+                    }
+
+                    const sig = hasActiveSignal(best);
+                    let active = sig.active;
+                    let otherSiblingActive = false;
+
+                    // 在同栏兄弟标签间交叉比对激活态与相对样式（避免依赖单一蓝色类名）
+                    if (bestContainer) {
+                        const bestBg = (window.getComputedStyle(best).backgroundColor || '').trim();
+                        const isNeutralBg = (raw) => (
+                            !raw ||
+                            raw === 'transparent' ||
+                            raw === 'rgba(0, 0, 0, 0)' ||
+                            raw === 'rgb(255, 255, 255)'
+                        );
+                        const bestBlueText = hasBlueText(best);
+                        let anyOtherNonBlue = false;
+                        let anyOtherNeutralBg = false;
+                        for (const sub of bestContainer.querySelectorAll('button, a, li, span, div, p, [role="tab"]')) {
+                            if (!isVisible(sub)) continue;
+                            const t = norm(sub.innerText);
+                            if (t === targetLabel || !siblingSet.has(t)) continue;
+                            if (hasActiveSignal(sub).active) otherSiblingActive = true;
+                            if (!hasBlueText(sub)) anyOtherNonBlue = true;
+                            if (isNeutralBg((window.getComputedStyle(sub).backgroundColor || '').trim())) {
+                                anyOtherNeutralBg = true;
+                            }
+                        }
+                        if (!active && !otherSiblingActive && ((bestBlueText && anyOtherNonBlue) || (!isNeutralBg(bestBg) && anyOtherNeutralBg))) {
+                            active = true;
+                        }
+                    }
+
+                    return { found: true, active, otherSiblingActive, score: bestScore };
+                }""",
+                ctx,
             )
+            return (
+                res
+                if isinstance(res, dict)
+                else {"found": False, "active": False, "otherSiblingActive": False}
+            )
+        except Exception:
+            return {"found": False, "active": False, "otherSiblingActive": False}
+
+    def _is_text_currently_visible(self, page: Any, text: str) -> bool:
+        info = self._inspect_subtab(page, text)
+        if info.get("found"):
+            return True
+        try:
+            # 仅在 DOM 评估异常/非子标签文本时兜底回退 Playwright exact 定位
+            return page.get_by_text(text, exact=True).first.is_visible(timeout=500)
         except Exception:
             return False
 
+    def _is_subtab_active(self, page: Any, label: str | SubtypeSpec) -> bool:
+        info = self._inspect_subtab(page, label)
+        return bool(info.get("found") and info.get("active"))
+
+    def _wait_loading_mask_clear(self, page: Any, timeout_s: float = 3.0) -> None:
+        """短暂等待 Element-UI 加载遮罩消散，避免点击子标签或分页控件被遮罩吞掉。"""
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        while time.monotonic() < deadline and not page.is_closed():
+            try:
+                mask = page.locator(".el-loading-mask").first
+                if not mask.is_visible(timeout=150):
+                    return
+            except Exception:
+                return
+            time.sleep(0.15)
+
+    def _click_subtab(self, page: Any, spec: SubtypeSpec, *, dom_timeout: int) -> bool:
+        """精准点击主内容区顶部目标子标签（绝不误点左侧主栏目菜单）。"""
+        self._wait_loading_mask_clear(page, timeout_s=3.0)
+        try:
+            page.evaluate("() => window.scrollTo(0, 0)")
+        except Exception:
+            pass
+
+        info = self._inspect_subtab(page, spec, mark_target=True)
+        if not info.get("found"):
+            return False
+
+        locator = page.locator('[data-miit-subtab-target="1"]').first
+        clicked = False
+        try:
+            if locator.is_visible(timeout=min(dom_timeout, 5_000)):
+                locator.scroll_into_view_if_needed(timeout=2_000)
+                locator.click(timeout=5_000)
+                clicked = True
+        except Exception:
+            clicked = False
+
+        if not clicked:
+            try:
+                clicked = bool(
+                    page.evaluate(
+                        """() => {
+                            const el = document.querySelector('[data-miit-subtab-target="1"]');
+                            if (!el) return false;
+                            el.scrollIntoView({ block: 'center', inline: 'center' });
+                            el.click();
+                            return true;
+                        }"""
+                    )
+                )
+            except Exception:
+                clicked = False
+
+        try:
+            page.evaluate(
+                """() => {
+                    document.querySelectorAll('[data-miit-subtab-target]').forEach(
+                        el => el.removeAttribute('data-miit-subtab-target')
+                    );
+                }"""
+            )
+        except Exception:
+            pass
+        return clicked
+
     def _wait_for_list_loaded(
-        self, page: Any, prev_list_pages: int, timeout_s: float | None = None
-    ) -> None:
+        self,
+        page: Any,
+        prev_list_pages: int,
+        timeout_s: float | None = None,
+        *,
+        expected_pair: tuple[str, str] | None = None,
+        prev_oversized_seq: int | None = None,
+        page_size_override: int | None = None,
+    ) -> str:
+        """等待列表响应落盘，返回 ``'ok'`` / ``'oversized'`` / ``'timeout'``。"""
+        eff_size = page_size_override or self._effective_page_size()
         wait_s = (
             timeout_s
             if timeout_s is not None
-            else list_load_timeout(self._effective_page_size())
+            else list_load_timeout(eff_size)
+        )
+        base_oversized = (
+            prev_oversized_seq if prev_oversized_seq is not None else self._oversized_seq
         )
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
-            if self.session_stats["list_pages"] > prev_list_pages:
-                return
+            current = (
+                self._subtype_list_pages.get(expected_pair, 0)
+                if expected_pair is not None
+                else self.session_stats["list_pages"]
+            )
+            if current > prev_list_pages:
+                return "ok"
+            if self._oversized_seq > base_oversized:
+                return "oversized"
             time.sleep(0.1)
+        return "timeout"
 
     def _ensure_on_subtype(
         self,
@@ -723,18 +1202,18 @@ class BrowserCollector:
         start_date: str,
         end_date: str,
         all_validity: bool,
-    ) -> None:
-        """确保浏览器停留在目标子栏目列表页（用于首次进入或手动刷新后的自愈恢复）。"""
+    ) -> bool:
+        """确保浏览器停留在目标子栏目列表页（用于首次进入或刷新恢复）；返回是否已确认切到目标子栏目。"""
         if page.is_closed():
-            return
+            return False
         if "/gateway/list" not in page.url:
             self._open_list_gateway(page, preferred_category=spec.category)
 
-        # 1. 仅当当前未处于该主栏目时才点击左侧主栏目（忽略换行精准点击）
+        # 1. 仅当顶部子标签栏尚未展示目标子栏目时才点击左侧主栏目
         eff_size = self._effective_page_size()
         switch_wait = max(6.0, transition_wait_timeout(eff_size))
         dom_timeout = max(5_000, dom_ready_timeout_ms(eff_size))
-        if not self._is_text_currently_visible(page, spec.label):
+        if not self._inspect_subtab(page, spec).get("found"):
             prev_pages = self.session_stats["list_pages"]
             if self._click_sidebar_category(page, spec.category):
                 deadline = time.monotonic() + switch_wait
@@ -742,6 +1221,7 @@ class BrowserCollector:
                     if (
                         self.captcha_guard.is_captcha_visible(page)
                         or self.session_stats["list_pages"] > prev_pages
+                        or self._inspect_subtab(page, spec).get("found")
                     ):
                         break
                     time.sleep(0.25)
@@ -751,25 +1231,54 @@ class BrowserCollector:
                     self.session_stats["captchas_waited"] += 1
                 self._wait_for_list_loaded(page, prev_pages)
 
-        # 2. 仅当目标子标签尚未高亮激活时才点击切换子标签（exact=True 防误点左侧栏）
-        if not self._is_subtab_active(page, spec.label):
-            prev_pages = self.session_stats["list_pages"]
-            subtab = page.get_by_text(spec.label, exact=True).first
-            if subtab.is_visible(timeout=dom_timeout):
-                subtab.click()
-                deadline = time.monotonic() + switch_wait
-                while time.monotonic() < deadline:
-                    if (
-                        self.captcha_guard.is_captcha_visible(page)
-                        or self.session_stats["list_pages"] > prev_pages
-                    ):
-                        break
-                    time.sleep(0.25)
-                if self.captcha_guard.wait_for_human(
-                    page, f"切换栏目：{spec.label}"
+        # 2. 精准点击主内容区顶部目标子标签，并在切换未生效时最多重试 3 次，杜绝静默停留在默认首栏
+        target_pair = (spec.category, spec.key)
+        for attempt in range(1, 4):
+            if page.is_closed():
+                return False
+            if self._is_on_expected_subtype(page, spec):
+                break
+            prev_sub_pages = self._subtype_list_pages.get(target_pair, 0)
+            prev_oversized = self._oversized_seq
+            if not self._click_subtab(page, spec, dom_timeout=dom_timeout):
+                if attempt < 3:
+                    # 顶部子标签暂未渲染时补点一次左侧主栏目
+                    self._click_sidebar_category(page, spec.category)
+                    time.sleep(1.0)
+                continue
+            deadline = time.monotonic() + switch_wait
+            while time.monotonic() < deadline:
+                if (
+                    self.captcha_guard.is_captcha_visible(page)
+                    or self._subtype_list_pages.get(target_pair, 0) > prev_sub_pages
+                    or self._oversized_seq > prev_oversized
+                    or self._is_subtab_active(page, spec)
                 ):
-                    self.session_stats["captchas_waited"] += 1
-                self._wait_for_list_loaded(page, prev_pages)
+                    break
+                time.sleep(0.25)
+            if self.captcha_guard.wait_for_human(
+                page,
+                f"切换栏目：{spec.label}",
+                abort_check=lambda: (
+                    self._oversized_seq > prev_oversized
+                    or self._subtype_list_pages.get(target_pair, 0) > prev_sub_pages
+                ),
+            ):
+                self.session_stats["captchas_waited"] += 1
+            load_st = self._wait_for_list_loaded(
+                page,
+                prev_sub_pages,
+                expected_pair=target_pair,
+                prev_oversized_seq=prev_oversized,
+            )
+            if load_st in ("ok", "oversized") or self._is_subtab_active(page, spec):
+                break
+            if attempt < 3 and not page.is_closed():
+                time.sleep(0.8)
+
+        on_target = self._is_on_expected_subtype(page, spec)
+        if not on_target:
+            return False
 
         # 3. 仅在用户显式指定筛选条件时才点“查询”
         self._apply_filters(
@@ -779,6 +1288,7 @@ class BrowserCollector:
             all_validity=all_validity,
             label=spec.label,
         )
+        return self._is_on_expected_subtype(page, spec)
 
     def _is_on_expected_subtype(self, page: Any, spec: SubtypeSpec) -> bool:
         if page.is_closed():
@@ -786,21 +1296,40 @@ class BrowserCollector:
         try:
             if "/gateway/list" not in page.url:
                 return False
-            return self._is_text_currently_visible(page, spec.label) and self._is_subtab_active(
-                page, spec.label
-            )
+            info = self._inspect_subtab(page, spec)
+            if info.get("found") and info.get("active"):
+                return True
+            # 网络接口真值兜底：未发生整页刷新、最近一次列表接口确属目标子栏目（如 bulletinType=23），
+            # 且顶部栏并未高亮其他兄弟子标签时，确认停留在目标栏目，杜绝误报“页面已刷新”
+            expected = (spec.category, spec.key)
+            if (
+                self._confirmed_list_pair == expected
+                and self._confirmed_list_nav_seq == self._nav_reset_seq
+                and not info.get("otherSiblingActive")
+            ):
+                return True
+            return False
         except Exception:
             return False
 
     def _resolve_total_pages(self) -> int:
-        """优先读取服务端返回的 totalPage；缺失时按 totalCount 与当前每页条数换算。"""
+        """优先读取服务端返回的 totalPage；若最近一次响应是超限拆页子页，则按当前主每页条数换算。"""
         ev = self.last_list_event
         if not ev:
             return 0
+        eff_size = self._effective_page_size()
+        if (
+            ev.total_count
+            and ev.total_count > 0
+            and eff_size > 0
+            and ev.page_size
+            and ev.page_size != eff_size
+        ):
+            return math.ceil(ev.total_count / eff_size)
         if ev.total_pages and ev.total_pages > 0:
             return ev.total_pages
         if ev.total_count and ev.total_count > 0:
-            size = ev.page_size or self._effective_page_size()
+            size = ev.page_size or eff_size
             if size > 0:
                 return math.ceil(ev.total_count / size)
         return 0
@@ -833,6 +1362,7 @@ class BrowserCollector:
     ) -> None:
         self.active_category = spec.category
         self.active_subtype = spec.key
+        self._active_list_latest_date = ""
         if self.last_list_event is not None and (
             self.last_list_event.category != spec.category
             or self.last_list_event.subtype != spec.key
@@ -852,7 +1382,9 @@ class BrowserCollector:
             else None
         )
 
-        self._ensure_on_subtype(
+        prev_oversized_before_enter = self._oversized_seq
+        target_pair = (spec.category, spec.key)
+        entered_subtype = self._ensure_on_subtype(
             page,
             spec,
             start_date=start_date,
@@ -880,15 +1412,76 @@ class BrowserCollector:
                 )
 
         remote_pages = self._resolve_total_pages()
-        if remote_pages > 0 and effective_start > remote_pages:
+        remote_total = (
+            int(self.last_list_event.total_count)
+            if self.last_list_event and self.last_list_event.total_count
+            else 0
+        )
+        already_covered_all = bool(
+            prior_progress
+            and prior_progress.covered > 0
+            and (
+                (remote_total > 0 and prior_progress.covered >= remote_total)
+                or (remote_pages > 0 and effective_start > remote_pages)
+            )
+        )
+        if already_covered_all:
+            done_hint = (
+                f"全部 {remote_pages} 页（约 {remote_total:,} 条）"
+                if remote_pages and remote_total
+                else f"全部 {remote_pages} 页"
+            )
             self.console.print(
-                f"[green]✓ 「{spec.label}」历史断点已覆盖全部 {remote_pages} 页，跳过本栏目。[/green]"
+                f"[green]✓ 「{spec.label}」历史断点已覆盖{done_hint}，跳过本栏目。[/green]"
             )
             return
 
-        if effective_start > 1:
-            self._jump_to_page(page, effective_start, spec.label)
-            remote_pages = self._resolve_total_pages() or remote_pages
+        if effective_start == 1 and self._oversized_seq > prev_oversized_before_enter:
+            self._recover_oversized_page(
+                page,
+                spec,
+                failed_page=1,
+                failed_page_size=current_page_size,
+                total_count=remote_total or None,
+            )
+            effective_start = max(
+                2,
+                self._resume_page(spec.category, spec.key)
+                if (resume and not explicit_backfill)
+                else 2,
+            )
+
+        if effective_start > 1 and entered_subtype:
+            while not page.is_closed():
+                if remote_pages > 0 and effective_start > remote_pages:
+                    self.console.print(
+                        f"[green]✓ 「{spec.label}」已到达末页（共 {remote_pages} 页），本栏目采集完成。[/green]"
+                    )
+                    return
+                jump_status = self._jump_to_page(
+                    page, effective_start, spec.label, expected_pair=target_pair
+                )
+                remote_pages = self._resolve_total_pages() or remote_pages
+                remote_total = (
+                    int(self.last_list_event.total_count)
+                    if self.last_list_event and self.last_list_event.total_count
+                    else remote_total
+                )
+                if jump_status != "oversized":
+                    break
+                self._recover_oversized_page(
+                    page,
+                    spec,
+                    failed_page=effective_start,
+                    failed_page_size=self._effective_page_size(),
+                    total_count=remote_total or None,
+                )
+                effective_start = max(
+                    effective_start + 1,
+                    self._resume_page(spec.category, spec.key)
+                    if (resume and not explicit_backfill)
+                    else effective_start + 1,
+                )
 
         # 5. 逐页采集（max_pages <= 0 表示全量采至最后一页），支持手动刷新自愈恢复
         pages_processed = 0
@@ -932,8 +1525,14 @@ class BrowserCollector:
                 def _set_status(msg: str) -> None:
                     progress.update(task_id, status=msg)
 
-                def _recover(reason: str, target_pg: int) -> None:
-                    """检测到手动刷新或跳离当前子栏目时，自动回到目标栏目并跳回对应页码。"""
+                recover_failures = 0
+
+                def _recover(reason: str, target_pg: int) -> int | None:
+                    """检测到手动刷新或跳离当前子栏目时，确认切回目标子栏目后再跳回对应页码。
+
+                    返回恢复后浏览器实际停留的目标页码；未能切回目标子栏目时返回 ``None``。
+                    """
+                    nonlocal recover_failures
                     # 补采时只重试当前页；正常采集时以状态库中已入库的下一页为准
                     db_next = (
                         target_pg
@@ -946,15 +1545,67 @@ class BrowserCollector:
                     )
                     _set_status("[yellow]页面恢复中...[/yellow]")
                     time.sleep(1.2)
-                    self._ensure_on_subtype(
+                    switched = self._ensure_on_subtype(
                         page,
                         spec,
                         start_date=start_date,
                         end_date=end_date,
                         all_validity=all_validity,
                     )
+                    if not switched or not self._is_on_expected_subtype(page, spec):
+                        # 严禁在未切回目标子栏目时贸然跳页，避免在默认首栏（如招标公告）上反复空转
+                        recover_failures += 1
+                        if recover_failures >= 2 and not page.is_closed():
+                            progress.console.print(
+                                f"[bold yellow]⚠ 自动切回「{spec.label}」未生效（第 {recover_failures} 次），"
+                                f"请在浏览器中手动点击顶部的「{spec.label}」标签，检测到切换后将自动继续…[/bold yellow]"
+                            )
+                            _set_status(f"[yellow]请手动点「{spec.label}」[/yellow]")
+                            wait_deadline = time.monotonic() + 25.0
+                            while time.monotonic() < wait_deadline and not page.is_closed():
+                                if self.captcha_guard.wait_for_human(
+                                    page, f"切换栏目：{spec.label}"
+                                ):
+                                    self.session_stats["captchas_waited"] += 1
+                                if self._is_on_expected_subtype(page, spec):
+                                    switched = True
+                                    break
+                                time.sleep(0.5)
+                        if not switched:
+                            return None
+                    recover_failures = 0
+                    landed_pg = resume_pg
                     if resume_pg > 1 and not page.is_closed():
-                        self._jump_to_page(page, resume_pg, spec.label)
+                        jump_st = self._jump_to_page(
+                            page, resume_pg, spec.label, expected_pair=target_pair
+                        )
+                        if jump_st == "oversized":
+                            self._recover_oversized_page(
+                                page,
+                                spec,
+                                failed_page=resume_pg,
+                                failed_page_size=self._effective_page_size(),
+                                total_count=(
+                                    int(self.last_list_event.total_count)
+                                    if self.last_list_event and self.last_list_event.total_count
+                                    else None
+                                ),
+                            )
+                            next_after = max(
+                                resume_pg + 1,
+                                self._resume_page(spec.category, spec.key)
+                                if (resume and not explicit_backfill)
+                                else resume_pg + 1,
+                            )
+                            if not page.is_closed():
+                                self._jump_to_page(
+                                    page,
+                                    next_after,
+                                    spec.label,
+                                    expected_pair=target_pair,
+                                )
+                            landed_pg = next_after
+                    return landed_pg
 
                 self.captcha_guard.status_callback = _set_status
 
@@ -964,12 +1615,9 @@ class BrowserCollector:
                     try:
                         # 检测是否因手动刷新离开了目标列表页
                         if not self._is_on_expected_subtype(page, spec):
-                            _recover("页面已刷新或离开目标栏目", current_page)
-                            current_page = (
-                                max(current_page, self._resume_page(spec.category, spec.key))
-                                if (resume and not explicit_backfill)
-                                else current_page
-                            )
+                            landed = _recover("页面已刷新或离开目标栏目", current_page)
+                            if landed is not None:
+                                current_page = landed
                             continue
 
                         if self.captcha_guard.wait_for_human(
@@ -978,13 +1626,17 @@ class BrowserCollector:
                             self.session_stats["captchas_waited"] += 1
 
                         if not self._is_on_expected_subtype(page, spec):
-                            _recover("验证期间页面发生刷新", current_page)
+                            landed = _recover("验证期间页面发生刷新", current_page)
+                            if landed is not None:
+                                current_page = landed
                             continue
 
-                        # 若列表尚未渲染出条目，按页大小动态等待列表响应落地，避免大页过早判空
+                        # 若列表尚未渲染出条目，按页大小动态等待目标栏目列表响应落地
                         if not (self.last_list_event and self.last_list_event.list_items):
                             self._wait_for_list_loaded(
-                                page, self.session_stats["list_pages"] - 1
+                                page,
+                                self._subtype_list_pages.get(target_pair, 0),
+                                expected_pair=target_pair,
                             )
 
                         if fetch_details:
@@ -1030,13 +1682,16 @@ class BrowserCollector:
                             break
 
                         _set_status(f"[cyan]翻至第 {current_page + 1} 页...[/cyan]")
-                        prev_pages = self.session_stats["list_pages"]
+                        prev_sub_pages = self._subtype_list_pages.get(target_pair, 0)
+                        prev_oversized = self._oversized_seq
                         next_state = self._click_next_page(
                             page,
                             current_page + 1,
                             spec.label,
-                            prev_pages=prev_pages,
+                            prev_pages=prev_sub_pages,
                             remote_total_pages=remote_pages,
+                            prev_oversized_seq=prev_oversized,
+                            expected_pair=target_pair,
                         )
                         if next_state == "end":
                             progress.console.print(
@@ -1044,11 +1699,60 @@ class BrowserCollector:
                             )
                             break
                         if next_state == "lost":
-                            _recover("翻页时页面重载", current_page + 1)
+                            landed = _recover("翻页时页面重载", current_page + 1)
+                            if landed is not None:
+                                current_page = landed
                             continue
 
-                        self._wait_for_list_loaded(page, prev_pages)
-                        current_page += 1
+                        load_status = self._wait_for_list_loaded(
+                            page,
+                            prev_sub_pages,
+                            expected_pair=target_pair,
+                            prev_oversized_seq=prev_oversized,
+                        )
+                        if load_status == "oversized":
+                            _set_status(f"[yellow]第 {current_page + 1} 页超限拆页中...[/yellow]")
+                            self._recover_oversized_page(
+                                page,
+                                spec,
+                                failed_page=current_page + 1,
+                                failed_page_size=self._effective_page_size(),
+                                total_count=(
+                                    int(self.last_list_event.total_count)
+                                    if self.last_list_event and self.last_list_event.total_count
+                                    else None
+                                ),
+                            )
+                            next_pg = max(
+                                current_page + 2,
+                                self._resume_page(spec.category, spec.key)
+                                if (resume and not explicit_backfill)
+                                else current_page + 2,
+                            )
+                            resolved_total = self._resolve_total_pages()
+                            if resolved_total:
+                                remote_pages = resolved_total
+                            if remote_pages > 0 and next_pg > remote_pages:
+                                progress.console.print(
+                                    f"[green]✓ 「{spec.label}」已到达末页（共 {remote_pages} 页），本栏目采集完成。[/green]"
+                                )
+                                break
+                            self._jump_to_page(
+                                page, next_pg, spec.label, expected_pair=target_pair
+                            )
+                            current_page = next_pg
+                        elif load_status == "timeout":
+                            reason = (
+                                "翻页响应超时"
+                                if self._is_on_expected_subtype(page, spec)
+                                else "翻页后离开目标栏目"
+                            )
+                            landed = _recover(reason, current_page + 1)
+                            if landed is not None:
+                                current_page = landed
+                            continue
+                        else:
+                            current_page += 1
                         progress.update(
                             task_id,
                             **self._page_progress_fields(current_page),
@@ -1073,7 +1777,9 @@ class BrowserCollector:
                         if page.is_closed() or "closed" in str(exc).lower():
                             break
                         logger.warning("单页循环捕获瞬时异常，尝试自愈恢复：%s", exc)
-                        _recover("页面上下文重载", current_page)
+                        landed = _recover("页面上下文重载", current_page)
+                        if landed is not None:
+                            current_page = landed
         finally:
             self.captcha_guard.status_callback = None
             self._active_progress = None
@@ -1119,25 +1825,276 @@ class BrowserCollector:
             except Exception:
                 pass
 
-    def _jump_to_page(self, page: Any, target_page: int, label: str) -> None:
-        eff_size = self._effective_page_size()
+    def _recover_oversized_page(
+        self,
+        page: Any,
+        spec: SubtypeSpec,
+        *,
+        failed_page: int,
+        failed_page_size: int,
+        total_count: int | None = None,
+    ) -> dict[str, int]:
+        """对触发服务端 5MB JSON 上限的列表页执行二分缩小页大小拆页采集。
+
+        - 若是整页 1000 条累计超限：拆为 2 个 500 条子页即可 100% 完整找回；
+        - 若是页内含个别 >5MB 坏记录：沿整除链（1000→500→250→125→25）精准隔离，
+          自动找回其余 975+ 条记录，并将无法序列化的最小叶分片标记覆盖，避免续采死循环。
+        """
+        out_console = (
+            self._active_progress.console
+            if self._active_progress is not None
+            else self.console
+        )
+        base_size = max(1, int(failed_page_size or self._effective_page_size()))
+        start_offset = max(0, (int(failed_page) - 1) * base_size)
+        end_offset = start_offset + base_size
+        min_split = (
+            OVERSIZED_MIN_SPLIT_SIZE if base_size > OVERSIZED_MIN_SPLIT_SIZE else 1
+        )
+        pending_ranges: list[tuple[int, int]] = [(start_offset, end_offset)]
+        recovered_items = 0
+        skipped_items = 0
+        sub_pages_ok = 0
+
         try:
+            while pending_ranges and not page.is_closed():
+                seg_start, seg_end = pending_ranges.pop(0)
+                seg_size = seg_end - seg_start
+                sub_limit = next_split_page_size(seg_size)
+                if sub_limit is None or sub_limit < min_split:
+                    leaf_page = seg_start // seg_size + 1
+                    self.state_db.record_skipped_list_slice(
+                        category=spec.category,
+                        subtype=spec.key,
+                        filter_hash=self.current_filter_hash,
+                        page_size=seg_size,
+                        page_num=leaf_page,
+                        total_count=total_count,
+                    )
+                    skipped_items += seg_size
+                    out_console.print(
+                        f"[yellow]⚠ 偏移 {seg_start:,}~{seg_end:,}（{seg_size} 条）包含服务端 "
+                        f">5MB 超限坏记录，已跳过该最小分片以防续采死循环。[/yellow]"
+                    )
+                    continue
+
+                sub_pages = sub_pages_for_range(seg_start, seg_end, sub_limit)
+                out_console.print(
+                    f"[cyan]↳ 自动拆页恢复：偏移 {seg_start:,}~{seg_end:,} 降为 {sub_limit} 条/页"
+                    f"（第 {sub_pages[0]}~{sub_pages[-1]} 页，共 {len(sub_pages)} 页）…[/cyan]"
+                )
+                failed_sub_ranges: list[tuple[int, int]] = []
+                for sub_pg in sub_pages:
+                    if page.is_closed():
+                        break
+                    if self.state_db.has_list_page_coverage(
+                        category=spec.category,
+                        subtype=spec.key,
+                        filter_hash=self.current_filter_hash,
+                        page_size=sub_limit,
+                        page_num=sub_pg,
+                    ):
+                        continue
+                    self._route_list_override = (sub_pg, sub_limit)
+                    before_new = self.session_stats["new_items"]
+                    status = self._jump_to_page(
+                        page,
+                        sub_pg,
+                        f"{spec.label} · 拆页({sub_limit}条/页)",
+                        page_size_override=sub_limit,
+                    )
+                    if status in ("timeout", "error") and not page.is_closed():
+                        time.sleep(1.2)
+                        status = self._jump_to_page(
+                            page,
+                            sub_pg,
+                            f"{spec.label} · 拆页重试({sub_limit}条/页)",
+                            page_size_override=sub_limit,
+                        )
+                    if status == "ok":
+                        sub_pages_ok += 1
+                        got = max(
+                            self.session_stats["new_items"] - before_new,
+                            len(self.last_list_event.list_items)
+                            if self.last_list_event
+                            else 0,
+                        )
+                        recovered_items += got
+                        delay_low, delay_high = list_only_page_delay(
+                            sub_limit,
+                            self.config.rate_limit.list_only_page_delay_min,
+                            self.config.rate_limit.list_only_page_delay_max,
+                        )
+                        self._sleep_interval(delay_low, delay_high)
+                    elif status == "oversized":
+                        failed_sub_ranges.append(
+                            ((sub_pg - 1) * sub_limit, sub_pg * sub_limit)
+                        )
+                    else:
+                        out_console.print(
+                            f"[yellow]拆页第 {sub_pg} 页（{sub_limit} 条/页）未能完成（{status}），保留缺口待下次补采。[/yellow]"
+                        )
+                if failed_sub_ranges:
+                    pending_ranges = failed_sub_ranges + pending_ranges
+        finally:
+            self._route_list_override = None
+            self._dismiss_captcha_modal(page)
+
+        skip_note = f"，跳过 {skipped_items} 条服务端 >5MB 坏片" if skipped_items else ""
+        out_console.print(
+            f"[green]✓ 第 {failed_page} 页超限拆页完成：成功 {sub_pages_ok} 个子页"
+            f"（覆盖约 {recovered_items:,} 条{skip_note}），"
+            f"恢复 {self._effective_page_size()} 条/页继续采集。[/green]"
+        )
+        return {
+            "sub_pages_ok": sub_pages_ok,
+            "recovered_items": recovered_items,
+            "skipped_items": skipped_items,
+        }
+
+    def _dismiss_captcha_modal(self, page: Any) -> None:
+        """尝试关闭因服务端 500 报错残留的滑块弹窗，避免遮挡后续分页输入框。"""
+        if page is None or page.is_closed():
+            return
+        if not self.captcha_guard.is_captcha_visible(page):
+            return
+        for selector in (
+            ".verifybox-close",
+            ".verify-close",
+            ".el-dialog__headerbtn",
+            "button[aria-label='Close']",
+            ".icon-close",
+        ):
+            try:
+                btn = page.locator(selector).first
+                if btn.is_visible(timeout=400):
+                    btn.click(timeout=1_000)
+                    time.sleep(0.25)
+                    if not self.captcha_guard.is_captcha_visible(page):
+                        return
+            except Exception:
+                continue
+        try:
+            page.keyboard.press("Escape")
+            time.sleep(0.25)
+        except Exception:
+            pass
+
+    def _jump_to_page(
+        self,
+        page: Any,
+        target_page: int,
+        label: str,
+        *,
+        page_size_override: int | None = None,
+        expected_pair: tuple[str, str] | None = None,
+    ) -> str:
+        eff_size = page_size_override or self._effective_page_size()
+
+        def _page_counter() -> int:
+            return (
+                self._subtype_list_pages.get(expected_pair, 0)
+                if expected_pair is not None
+                else self.session_stats["list_pages"]
+            )
+
+        try:
+            prev_pages = _page_counter()
+            prev_oversized = self._oversized_seq
+
+            # 若拆页期间滑块弹窗因上一次 500 超限仍停留在页面上，直接复用该弹窗等待用户滑块：
+            # _route_list_override 已就位，滑块通过后请求会自动改写为目标 (sub_page, sub_limit)，
+            # 无需穿透遮罩点击被挡住的分页输入框。
+            if (
+                self._route_list_override is not None
+                and self.captcha_guard.is_captcha_visible(page)
+            ):
+                if self.captcha_guard.wait_for_human(
+                    page,
+                    f"{label} · 跳转至第 {target_page} 页",
+                    abort_check=lambda: (
+                        self._oversized_seq > prev_oversized
+                        or _page_counter() > prev_pages
+                    ),
+                ):
+                    self.session_stats["captchas_waited"] += 1
+                if self._oversized_seq > prev_oversized:
+                    return "oversized"
+                return self._wait_for_list_loaded(
+                    page,
+                    prev_pages,
+                    expected_pair=expected_pair,
+                    prev_oversized_seq=prev_oversized,
+                    page_size_override=eff_size,
+                )
+
             jump_input = page.locator(".el-pagination__editor input").first
             if jump_input.is_visible(timeout=dom_ready_timeout_ms(eff_size)):
-                prev_pages = self.session_stats["list_pages"]
-                jump_input.fill(str(target_page))
-                jump_input.press("Enter")
+                current_val = ""
+                try:
+                    current_val = (jump_input.input_value(timeout=1_000) or "").strip()
+                except Exception:
+                    current_val = ""
+                triggered = False
+                # 仅在超限拆页路由改写生效或目标就是第 1 页时才点“查询”触发重发；
+                # 普通跳页（target_page > 1 且无路由改写）点“查询”会被前端重置回第 1 页！
+                if current_val == str(target_page):
+                    if self._route_list_override is not None or target_page == 1:
+                        query_btn = page.locator("button:has-text('查询')").first
+                        try:
+                            if query_btn.is_visible(timeout=1_000):
+                                query_btn.click()
+                                triggered = True
+                        except Exception:
+                            triggered = False
+                    elif (
+                        expected_pair is not None
+                        and self.last_list_event is not None
+                        and (self.last_list_event.category, self.last_list_event.subtype)
+                        == expected_pair
+                        and self.last_list_event.page_num == target_page
+                    ):
+                        return "ok"
+                    else:
+                        try:
+                            jump_input.click()
+                            jump_input.fill("")
+                            jump_input.fill(str(target_page))
+                            jump_input.press("Enter")
+                            triggered = True
+                        except Exception:
+                            triggered = False
+                if not triggered:
+                    jump_input.fill(str(target_page))
+                    jump_input.press("Enter")
                 deadline = time.monotonic() + transition_wait_timeout(eff_size)
                 while time.monotonic() < deadline:
                     if (
                         self.captcha_guard.is_captcha_visible(page)
-                        or self.session_stats["list_pages"] > prev_pages
+                        or _page_counter() > prev_pages
+                        or self._oversized_seq > prev_oversized
                     ):
                         break
                     time.sleep(0.1)
-                if self.captcha_guard.wait_for_human(page, f"{label} · 跳转至第 {target_page} 页"):
+                if self.captcha_guard.wait_for_human(
+                    page,
+                    f"{label} · 跳转至第 {target_page} 页",
+                    abort_check=lambda: (
+                        self._oversized_seq > prev_oversized
+                        or _page_counter() > prev_pages
+                    ),
+                ):
                     self.session_stats["captchas_waited"] += 1
-                self._wait_for_list_loaded(page, prev_pages)
+                if self._oversized_seq > prev_oversized:
+                    return "oversized"
+                return self._wait_for_list_loaded(
+                    page,
+                    prev_pages,
+                    expected_pair=expected_pair,
+                    prev_oversized_seq=prev_oversized,
+                    page_size_override=eff_size,
+                )
+            return "error"
         except Exception as exc:
             out_console = (
                 self._active_progress.console if self._active_progress is not None else self.console
@@ -1145,6 +2102,7 @@ class BrowserCollector:
             out_console.print(
                 f"[yellow]自动跳转至第 {target_page} 页失败（{exc}），请在浏览器中手动翻至目标页。[/yellow]"
             )
+            return "error"
 
     def _click_next_page(
         self,
@@ -1154,6 +2112,8 @@ class BrowserCollector:
         *,
         prev_pages: int | None = None,
         remote_total_pages: int = 0,
+        prev_oversized_seq: int | None = None,
+        expected_pair: tuple[str, str] | None = None,
     ) -> str:
         """点击下一页，返回 'clicked' / 'end'（确认到达真实末页） / 'lost'（刷新或页面脱离）。"""
         # 自定义单页条数时，前端分页控件仍按默认 15 条推算总页数，必须先按服务端总页数截断
@@ -1161,6 +2121,14 @@ class BrowserCollector:
             return "end"
         eff_size = self._effective_page_size()
         next_btn = page.locator("button.btn-next").first
+
+        def _page_counter() -> int:
+            return (
+                self._subtype_list_pages.get(expected_pair, 0)
+                if expected_pair is not None
+                else self.session_stats["list_pages"]
+            )
+
         try:
             if not next_btn.is_visible(timeout=dom_ready_timeout_ms(eff_size)):
                 return "lost"
@@ -1168,18 +2136,29 @@ class BrowserCollector:
                 if remote_total_pages == 0 and self.last_list_event and self.last_list_event.list_items:
                     return "end"
                 return "lost"
-            base_pages = prev_pages if prev_pages is not None else self.session_stats["list_pages"]
+            base_pages = prev_pages if prev_pages is not None else _page_counter()
+            base_oversized = (
+                prev_oversized_seq if prev_oversized_seq is not None else self._oversized_seq
+            )
             next_btn.click()
-            # 事件驱动等待：滑块弹窗或新页列表一出现即立刻继续
+            # 事件驱动等待：滑块弹窗、新页列表或 5MB 超限报错一出现即立刻继续
             deadline = time.monotonic() + transition_wait_timeout(eff_size)
             while time.monotonic() < deadline:
                 if (
                     self.captcha_guard.is_captcha_visible(page)
-                    or self.session_stats["list_pages"] > base_pages
+                    or _page_counter() > base_pages
+                    or self._oversized_seq > base_oversized
                 ):
                     break
                 time.sleep(0.1)
-            if self.captcha_guard.wait_for_human(page, f"{label} · 翻至第 {next_page_num} 页"):
+            if self.captcha_guard.wait_for_human(
+                page,
+                f"{label} · 翻至第 {next_page_num} 页",
+                abort_check=lambda: (
+                    self._oversized_seq > base_oversized
+                    or _page_counter() > base_pages
+                ),
+            ):
                 self.session_stats["captchas_waited"] += 1
             if "/gateway/list" not in page.url:
                 return "lost"
@@ -1204,7 +2183,11 @@ class BrowserCollector:
         )
         for idx in range(row_count):
             expected_item = current_items[idx] if idx < len(current_items) else None
-            if expected_item and self.state_db.is_detail_fetched(expected_item.uuid):
+            if expected_item and self.state_db.is_detail_fetched(
+                expected_item.uuid,
+                category=expected_item.category,
+                subtype=expected_item.subtype,
+            ):
                 continue
 
             row_locator = self._locate_list_row(page, expected_item.title if expected_item else "", idx)

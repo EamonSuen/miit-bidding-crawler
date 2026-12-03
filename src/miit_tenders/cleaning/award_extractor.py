@@ -603,6 +603,10 @@ def extract_award_announcement(
     )
     pub_start, pub_end = parse_date_range(pub_period_line)
     api_data = (record.raw_json or {}).get("data")
+    if not isinstance(api_data, dict):
+        alt_entity = (record.raw_json or {}).get("bidRecordTEntity")
+        if isinstance(alt_entity, dict):
+            api_data = alt_entity
     if isinstance(api_data, dict):
         if not pub_start:
             pub_start = normalize_date(str(api_data.get("delDate") or ""))
@@ -634,11 +638,17 @@ def extract_award_announcement(
             sign_date = dt
             break
 
-    api_pub_date = (
-        normalize_date(str(api_data.get("publishTime") or ""))
-        if isinstance(api_data, dict)
-        else ""
-    )
+    api_pub_date = ""
+    if isinstance(api_data, dict):
+        for dkey in (
+            "publishTime",
+            "extend3",
+            "bidAcceptanceNotificaiton",
+            "bidPublishDate",
+        ):
+            api_pub_date = normalize_date(str(api_data.get(dkey) or ""))
+            if api_pub_date:
+                break
     publish_date = normalize_date(record.publish_date) or api_pub_date or sign_date
 
     # 候选人 / 中标人提取（段落优先 + 表格补充 + 单中标人兜底 + 官方 otherInfos 融合）

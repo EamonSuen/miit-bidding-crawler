@@ -154,6 +154,7 @@ class EgressGateway:
         self.endpoints = endpoints
         self.base_port = base_port
         self.console = console
+        self.direct_fallback_url: str = ""
         self._proc: subprocess.Popen[bytes] | None = None
 
     # -- 路径 ----------------------------------------------------------
@@ -251,7 +252,14 @@ class EgressGateway:
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-    def start(self, *, probe: bool = True, wait_timeout: float = 25.0) -> list[EgressSlot]:
+    def start(
+        self,
+        *,
+        probe: bool = True,
+        wait_timeout: float = 25.0,
+        probe_timeout: float = 8.0,
+        direct_fallback_url: str = "",
+    ) -> list[EgressSlot]:
         with self._start_lock():
             existing = self.running_state(self.root)
             if existing is not None:
@@ -312,7 +320,10 @@ class EgressGateway:
                         f"{xray_version(binary) or 'xray'}，{len(slots)} 条链路）"
                     )
                 if probe:
-                    slots = self.probe()
+                    slots = self.probe(
+                        timeout=probe_timeout,
+                        direct_fallback_url=direct_fallback_url or self.direct_fallback_url,
+                    )
                     self.save_state(slots, pid=self._proc.pid, binary=str(binary))
                 return slots
             except BaseException:
@@ -328,7 +339,9 @@ class EgressGateway:
                     )
                 raise
 
-    def probe(self, *, timeout: float = 12.0) -> list[EgressSlot]:
+    def probe(
+        self, *, timeout: float = 8.0, direct_fallback_url: str = ""
+    ) -> list[EgressSlot]:
         """并发探测每个槽位的出口 IP，返回带结果的槽位列表。"""
         from concurrent.futures import ThreadPoolExecutor
 
@@ -337,8 +350,12 @@ class EgressGateway:
         def _probe(slot: EgressSlot) -> EgressSlot:
             try:
                 urls = DIRECT_IP_ECHO_URLS if slot.is_direct else IP_ECHO_URLS
+                kwargs: dict[str, Any] = {"urls": urls, "timeout": timeout}
+                if slot.is_direct and direct_fallback_url:
+                    kwargs["fallback_target_url"] = direct_fallback_url
+                    kwargs["fallback_ip"] = "direct"
                 result: ProbeResult = fetch_egress_ip(
-                    "127.0.0.1", slot.socks_port, urls=urls, timeout=timeout
+                    "127.0.0.1", slot.socks_port, **kwargs
                 )
                 slot.egress_ip = result.ip
                 slot.latency_ms = round(result.latency_ms, 1)
@@ -430,7 +447,12 @@ class EgressGateway:
         return [EgressSlot.from_dict(item) for item in state.get("slots") or []]
 
     @staticmethod
-    def probe_state(state: dict[str, Any], *, timeout: float = 12.0) -> list[EgressSlot]:
+    def probe_state(
+        state: dict[str, Any],
+        *,
+        timeout: float = 8.0,
+        direct_fallback_url: str = "",
+    ) -> list[EgressSlot]:
         from concurrent.futures import ThreadPoolExecutor
 
         slots = EgressGateway.slots_from_state(state)
@@ -438,9 +460,11 @@ class EgressGateway:
         def _probe(slot: EgressSlot) -> EgressSlot:
             try:
                 urls = DIRECT_IP_ECHO_URLS if slot.is_direct else IP_ECHO_URLS
-                result = fetch_egress_ip(
-                    "127.0.0.1", slot.socks_port, urls=urls, timeout=timeout
-                )
+                kwargs: dict[str, Any] = {"urls": urls, "timeout": timeout}
+                if slot.is_direct and direct_fallback_url:
+                    kwargs["fallback_target_url"] = direct_fallback_url
+                    kwargs["fallback_ip"] = "direct"
+                result = fetch_egress_ip("127.0.0.1", slot.socks_port, **kwargs)
                 slot.egress_ip = result.ip
                 slot.latency_ms = round(result.latency_ms, 1)
                 slot.ok = True

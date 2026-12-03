@@ -166,6 +166,8 @@ def normalize_date(text: str | None) -> str:
         ts = int(cleaned) / (1000.0 if len(cleaned) == 13 else 1.0)
         try:
             dt = datetime.fromtimestamp(ts, tz=timezone(timedelta(hours=8)))
+            if dt.year < 1990:
+                return ""
             return dt.strftime("%Y-%m-%d")
         except (OverflowError, OSError, ValueError):
             return ""

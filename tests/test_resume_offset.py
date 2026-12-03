@@ -153,3 +153,76 @@ def test_large_page_numbers_do_not_clobber_smaller_page_size_coverage(tmp_path: 
         p2 = db.get_list_progress("award", "candidate_publicity")
         assert p2 is not None
         assert (p2.last_page, p2.page_size, p2.covered) == (115, 1000, 115000)
+
+
+def test_isolated_high_page_without_page_one_does_not_skip_subtype(tmp_path: Path) -> None:
+    """仅有孤岛高页（如 112 页）而缺少第 1 页时，断点应返回 covered=0 从第 1 页起采。"""
+    with StateDB(tmp_path / "s.db") as db:
+        db.record_list_page(
+            category="award",
+            subtype="result_publicity",
+            page_num=112,
+            total_count=119920,
+            total_pages=120,
+            item_count=1000,
+            request_body={"limit": 1000, "page": 112, "publicityType": "11"},
+        )
+        prog = db.get_list_progress("award", "result_publicity")
+        assert prog is not None
+        assert prog.last_page == 0 and prog.covered == 0
+
+
+def test_repair_misrouted_list_pages_and_summary_stats_uses_latest_remote_total(
+    tmp_path: Path,
+) -> None:
+    """修复串栏 list_pages 后，candidate_publicity 补齐 112 页，result_publicity 显示 1/25 页与 24,918。"""
+    from miit_tenders.models import RawListItem
+
+    with StateDB(tmp_path / "s.db") as db:
+        db.upsert_list_items(
+            [
+                RawListItem(
+                    uuid="r1",
+                    category="award",
+                    subtype="result_publicity",
+                    title="中标结果",
+                    publish_date="2026-12-02",
+                    raw_json={},
+                )
+            ]
+        )
+        # 历史误落入 result_publicity 的 publicityType=11 第 112 页 + 真实的第 1 页（24,918 条 / 25 页）
+        db.record_list_page(
+            category="award",
+            subtype="result_publicity",
+            page_num=112,
+            total_count=119920,
+            total_pages=120,
+            item_count=1000,
+            request_body={"limit": 1000, "page": 112, "publicityType": "11"},
+        )
+        db.record_list_page(
+            category="award",
+            subtype="result_publicity",
+            page_num=1,
+            total_count=24918,
+            total_pages=25,
+            item_count=1000,
+            request_body={"limit": 1000, "page": 1, "publicityType": "12"},
+        )
+        # 即使在清理前，看板也应自动忽略超过最新总页数(25)的 112 页，并展示最新远端总数 24,918
+        stats_before = db.get_summary_stats()
+        assert stats_before[0]["current_page"] == 1
+        assert stats_before[0]["current_total_pages"] == 25
+        assert stats_before[0]["remote_total_count"] == 24918
+
+        # 执行一次性迁移修复：把 112 页归还给 candidate_publicity
+        res = db.repair_misrouted_list_pages()
+        assert res == {"rehomed": 1, "removed": 1}
+        assert db.repair_misrouted_list_pages() == {"rehomed": 0, "removed": 0}
+        assert db.get_list_progress("award", "result_publicity") is not None
+        assert db.get_list_progress("award", "result_publicity").last_page == 1  # type: ignore[union-attr]
+        cand_rows = db.conn.execute(
+            "SELECT page_num FROM list_page_coverage WHERE subtype='candidate_publicity' AND page_size=1000"
+        ).fetchall()
+        assert [int(r["page_num"]) for r in cand_rows] == [112]

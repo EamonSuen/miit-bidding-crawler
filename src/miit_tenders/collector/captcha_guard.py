@@ -46,11 +46,23 @@ class CaptchaGuard:
     def is_captcha_visible(self, page: Page) -> bool:
         return self._probe_captcha(page) is True
 
-    def wait_for_human(self, page: Page, context_label: str = "") -> bool:
+    def wait_for_human(
+        self,
+        page: Page,
+        context_label: str = "",
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
         """如果当前存在滑块验证码弹窗，暂停并提示用户手动滑块，直至验证完成。
 
-        返回 True 表示本次确实经历并完成了人工验证；False 表示未出现验证码或页面被刷新离开。
+        若传入 ``abort_check`` 且返回 True（例如后端在滑块通过后返回 5MB 超限报错，
+        前端未关闭弹窗反而原地刷新拼图），则立即退出等待，交由上层拆页恢复逻辑接管。
+        返回 True 表示本次确实经历并完成了人工验证；False 表示未出现验证码、被中止或页面被刷新离开。
         """
+        if abort_check is not None and abort_check():
+            self.captcha_triggered_flag = False
+            return False
+
         # 给前端留极短暂渲染窗口，确认刚触发的 slideCaptcha 是否已弹出模态框
         if self.captcha_triggered_flag and not self.is_captcha_visible(page):
             time.sleep(0.25)
@@ -84,6 +96,9 @@ class CaptchaGuard:
         deadline = time.monotonic() + self.rate_limit.captcha_wait_timeout
         while time.monotonic() < deadline:
             if page.is_closed():
+                self.captcha_triggered_flag = False
+                return False
+            if abort_check is not None and abort_check():
                 self.captcha_triggered_flag = False
                 return False
             visible = self._probe_captcha(page)

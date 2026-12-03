@@ -10,27 +10,104 @@ DEFAULT_PAGE_SIZE = 15
 #: 客户端允许设置的单页条数上限
 MAX_PAGE_SIZE = 1000
 
-#: 匹配的列表接口路径模式（覆盖招中标列表与滚动列表接口）
+#: 触发服务端 5MB JSON 长度上限（StreamConstraintsException）时，大页二分拆分的最小叶分片条数
+OVERSIZED_MIN_SPLIT_SIZE = 25
+
+#: 正式列表接口路径片段（用于精准识别列表响应，避免匹配预览 *ListDoor 接口）
+LIST_ENDPOINT_PATHS = (
+    "/gatewayPublicity/bidPublicityList",
+    "/gatewayPublicity/bidBulletinList",
+    "/gatewayExpert/getBidInformationList",
+)
+
+#: 匹配的正式列表接口路径模式（排除首页预览 *ListDoor 接口，避免其固定 10 条返回值触发页大小降级）
 LIST_ENDPOINT_PATTERNS = (
-    "**/gatewayPublicity/*List**",
-    "**/gatewayPublicity/publicityScroll**",
+    "**/gatewayPublicity/bidPublicityList",
+    "**/gatewayPublicity/bidPublicityList?*",
+    "**/gatewayPublicity/bidBulletinList",
+    "**/gatewayPublicity/bidBulletinList?*",
+    "**/gatewayExpert/getBidInformationList",
+    "**/gatewayExpert/getBidInformationList?*",
 )
 
 
-def apply_page_size(post_data: str | None, page_size: int) -> str | None:
-    """将列表请求 JSON 体中的 ``limit`` 设为目标每页条数；无需调整时返回 ``None``。"""
-    if not post_data or page_size <= 0:
+def is_list_endpoint_url(url: str) -> bool:
+    """判断 URL 是否属于正式分页列表接口（排除首页预览 *ListDoor）。"""
+    path = url.split("?", 1)[0]
+    if "listdoor" in path.lower():
+        return False
+    return any(path.endswith(suffix) for suffix in LIST_ENDPOINT_PATHS)
+
+
+def is_stream_constraints_error(text: str) -> bool:
+    """判断服务端错误响应是否命中 Jackson 5MB 字符串长度上限（StreamConstraintsException）。"""
+    if not text:
+        return False
+    low = text.lower()
+    return "streamconstraintsexception" in low or (
+        "string length" in low and "exceeds the maximum length" in low
+    )
+
+
+def next_split_page_size(current_size: int) -> int | None:
+    """返回 ``current_size`` 的最大真因数（<= 一半），保证拆分后的子页与原记录偏移严格对齐。
+
+    例如：``1000 → 500 → 250 → 125 → 25 → 5 → 1``；``15 → 5 → 1``。
+    """
+    n = int(current_size or 0)
+    if n <= 1:
+        return None
+    for d in range(n // 2, 0, -1):
+        if n % d == 0:
+            return d
+    return 1
+
+
+def sub_pages_for_range(
+    start_offset: int, end_offset: int, sub_page_size: int
+) -> list[int]:
+    """将 0-based 记录偏移区间 ``[start_offset, end_offset)`` 换算为 1-based 子页号列表。"""
+    if sub_page_size <= 0 or end_offset <= start_offset:
+        return []
+    first_page = start_offset // sub_page_size + 1
+    last_page = (end_offset - 1) // sub_page_size + 1
+    return list(range(first_page, last_page + 1))
+
+
+def apply_list_override(
+    post_data: str | None,
+    page_size: int,
+    *,
+    page_num: int | None = None,
+) -> str | None:
+    """改写列表请求 JSON 体中的 ``limit``（以及可选的 ``page``/``pageNum``）；无需改动时返回 ``None``。"""
+    if not post_data or (page_size <= 0 and page_num is None):
         return None
     try:
         payload = json.loads(post_data)
     except (TypeError, ValueError):
         return None
-    if not isinstance(payload, dict) or "limit" not in payload:
+    if not isinstance(payload, dict):
         return None
-    if payload.get("limit") == page_size:
+    changed = False
+    if page_size > 0 and "limit" in payload and payload.get("limit") != page_size:
+        payload["limit"] = page_size
+        changed = True
+    if page_num is not None and page_num > 0:
+        for key in ("page", "pageNum"):
+            if key in payload:
+                if payload.get(key) != page_num:
+                    payload[key] = page_num
+                    changed = True
+                break
+    if not changed:
         return None
-    payload["limit"] = page_size
     return json.dumps(payload, ensure_ascii=False)
+
+
+def apply_page_size(post_data: str | None, page_size: int) -> str | None:
+    """将列表请求 JSON 体中的 ``limit`` 设为目标每页条数；无需调整时返回 ``None``。"""
+    return apply_list_override(post_data, page_size)
 
 
 def list_load_timeout(page_size: int) -> float:

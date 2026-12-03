@@ -29,6 +29,35 @@ from .region_resolver import get_default_region_resolver
 
 AWARD_SUBTYPES = {"candidate_publicity", "result_publicity", "performance_publicity"}
 
+_PUBLICITY_TYPE_MAP = {
+    "11": ("award", "candidate_publicity"),
+    "12": ("award", "result_publicity"),
+}
+_BULLETIN_TYPE_MAP = {
+    "21": ("bid", "prequalification"),
+    "22": ("bid", "bid_bulletin"),
+    "23": ("bid", "termination"),
+}
+
+
+def _canonical_pair_for_detail(record: RawDetailRecord) -> tuple[str, str]:
+    """依据原始响应体内的明确接口类型码校准 (category, subtype)，防止历史串栏文件混入错误子表。"""
+    raw = record.raw_json or {}
+    if isinstance(raw, dict):
+        if isinstance(raw.get("bidRecordTEntity"), dict):
+            return "award", "performance_publicity"
+        data = raw.get("data")
+        if isinstance(data, dict):
+            ptype = str(data.get("publicityType") or "").strip()
+            if ptype in _PUBLICITY_TYPE_MAP:
+                return _PUBLICITY_TYPE_MAP[ptype]
+            btype = str(data.get("bulletinType") or "").strip()
+            if btype in _BULLETIN_TYPE_MAP:
+                return _BULLETIN_TYPE_MAP[btype]
+    if "getachievedetail" in (record.source_url or "").lower():
+        return "award", "performance_publicity"
+    return record.category, record.subtype
+
 
 @dataclass
 class CleaningReport:
@@ -94,7 +123,7 @@ class CleaningPipeline:
         candidates: list[AwardCandidateRecord] = []
         related_rows: list[RelatedAnnouncementRecord] = []
         attachments: list[AttachmentRecord] = []
-        seen_uuids: set[str] = set()
+        seen_keys: set[tuple[str, str, str]] = set()
 
         # 1. 遍历所有已落盘的详情 JSON
         detail_files = list(self.raw_store.iter_detail_files(category=category, subtype=subtype))
@@ -104,11 +133,28 @@ class CleaningPipeline:
 
         for idx, detail_path in enumerate(detail_files, start=1):
             record = self.raw_store.load_detail(detail_path)
-            if not record.uuid or record.uuid in seen_uuids:
+            true_cat, true_sub = _canonical_pair_for_detail(record)
+            record.category, record.subtype = true_cat, true_sub
+            if (category and record.category != category) or (
+                subtype and record.subtype != subtype
+            ):
                 if progress_callback and (idx % 20 == 0 or idx == total_files):
                     progress_callback(idx, total_files, "解析公告")
                 continue
-            seen_uuids.add(record.uuid)
+            if record.category and record.subtype and record.uuid:
+                canonical_path = self.raw_store.detail_path_for(
+                    record.category, record.subtype, record.uuid
+                )
+                if detail_path != canonical_path and canonical_path.exists():
+                    if progress_callback and (idx % 20 == 0 or idx == total_files):
+                        progress_callback(idx, total_files, "解析公告")
+                    continue
+            key = (record.category, record.subtype, record.uuid)
+            if not record.uuid or key in seen_keys:
+                if progress_callback and (idx % 20 == 0 or idx == total_files):
+                    progress_callback(idx, total_files, "解析公告")
+                continue
+            seen_keys.add(key)
 
             rel_path = self._rel_path(detail_path)
             is_award = record.category == "award" or record.subtype in AWARD_SUBTYPES
@@ -137,9 +183,12 @@ class CleaningPipeline:
                 pending = db.get_pending_details(category=category, subtype=subtype)
                 for row in pending:
                     uid = str(row["uuid"])
-                    if uid in seen_uuids:
+                    row_cat = str(row.get("category") or "")
+                    row_sub = str(row.get("subtype") or "")
+                    key = (row_cat, row_sub, uid)
+                    if not uid or key in seen_keys:
                         continue
-                    seen_uuids.add(uid)
+                    seen_keys.add(key)
                     title = str(row.get("title") or "")
                     reg = get_default_region_resolver().resolve(title=title)
                     announcements.append(
@@ -264,6 +313,10 @@ class CleaningPipeline:
                     conn.execute(f"DROP TABLE IF EXISTS {name}")
             if not df_all.empty:
                 conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_clean_ann_key "
+                    "ON announcements (category, subtype, uuid)"
+                )
+                conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_clean_ann_cat_date "
                     "ON announcements (category, subtype, publish_date)"
                 )
@@ -274,7 +327,7 @@ class CleaningPipeline:
             if not df_cand.empty:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_clean_cand_uuid "
-                    "ON award_candidates (announcement_uuid, rank)"
+                    "ON award_candidates (subtype, announcement_uuid, rank)"
                 )
             conn.commit()
         finally:
