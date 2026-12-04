@@ -7,9 +7,13 @@
 ## 数据下载与引用
 
 - **GitHub Release** [`data-2026-12-03`](https://github.com/EamonSuen/miit-tenders/releases/tag/data-2026-12-03)。公开附件为 [`miit-telecom-procurement-raw-2026-12-03.tar.zst`](https://github.com/EamonSuen/miit-tenders/releases/download/data-2026-12-03/miit-telecom-procurement-raw-2026-12-03.tar.zst)（约 769 MB）。
-- **Zenodo DOI** [`10.5281/zenodo.24788563`](https://doi.org/10.5281/zenodo.24788563) 已预留，Zenodo 记录发布后生效。
+- **Zenodo** 已公开发布[数据集 1.0.0](https://doi.org/10.5281/zenodo.24788563)，附件为 [`miit-telecom-procurement-raw.tar.gz`](https://zenodo.org/records/24788563/files/miit-telecom-procurement-raw.tar.gz?download=1)（约 2.44 GB）。
 
-归档中的公告发布日期为 **2011-11-05 至 2026-12-02**，其中 47 份详情的发布日期为空或无法解析。原始文件采集于 **2026-12-01 至 2026-12-03**（UTC+8）。压缩包保留原始 JSON 和 JSONL 的内容及目录结构，作为 Release 附件分发。
+引用此数据快照时可使用以下引文。
+
+> Sun, Y. (2026). *China MIIT Telecommunications Procurement Notices* (Version 1.0.0) [Data set]. Zenodo. [10.5281/zenodo.24788563](https://doi.org/10.5281/zenodo.24788563)
+
+归档中的公告发布日期为 **2011-11-05 至 2026-12-02**，其中 47 份详情的发布日期为空或无法解析。原始文件采集于 **2026-12-01 至 2026-12-03**（UTC+8）。两个压缩包包含相同的原始 JSON、JSONL 和目录结构。
 
 | 压缩包内目录 | 文件内容 |
 | --- | --- |
@@ -17,13 +21,21 @@
 | `lists/` | 6 份列表响应 JSONL，每个栏目一份 |
 | `dictionaries/` | 3 份接口字典快照 JSON |
 
-安装 `zstd` 后，在下载目录执行以下命令，将附件解压到一个新目录。
+下载 GitHub 的 `.tar.zst` 文件后，安装 `zstd` 并执行以下命令。
 
 ```bash
 mkdir miit-raw-snapshot && zstd -dc miit-telecom-procurement-raw-2026-12-03.tar.zst | tar -xf - -C miit-raw-snapshot
 ```
 
-附件 SHA-256 为 `86580e2299a29bad4653ec9047a4e7f817a69a90388fdff771259dc78219fcd9`。
+GitHub 附件 SHA-256 为 `86580e2299a29bad4653ec9047a4e7f817a69a90388fdff771259dc78219fcd9`。
+
+下载 Zenodo 的 `.tar.gz` 文件后，执行以下命令。
+
+```bash
+mkdir miit-raw-snapshot && tar -xzf miit-telecom-procurement-raw.tar.gz -C miit-raw-snapshot
+```
+
+Zenodo 附件 MD5 为 `c229a9656c10bfbb0784bf56ccfaf780`。
 
 ---
 
